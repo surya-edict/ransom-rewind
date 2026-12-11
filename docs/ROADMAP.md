@@ -11,8 +11,8 @@ Status: Day 1 done.
 There is no AWS account. Unit tests use the moto library and need no network.
 Everything that deploys (Terraform, the Lambda, the state machine, the
 simulator, the demo and its screenshots) runs against LocalStack, a local AWS
-emulator, at `http://localhost:4566`. The box setup, start and stop commands, and
-the known limits of the emulator are in `/workspace/ransom-rewind-env/SETUP.md`.
+emulator, at `http://localhost:4566`. The setup, start and stop commands, and
+the known limits of the emulator are in [local-setup.md](local-setup.md).
 Read it before touching the emulator.
 
 Things to keep in mind because of the emulator:
