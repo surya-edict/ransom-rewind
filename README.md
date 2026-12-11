@@ -1,5 +1,167 @@
-# ransom-rewind
+# Ransom-Rewind
 
-Detects ransomware-style writes on S3, blocks the writer, and rolls files back to their last clean version.
+[![ci](https://github.com/surya-edict/ransom-rewind/actions/workflows/ci.yml/badge.svg)](https://github.com/surya-edict/ransom-rewind/actions/workflows/ci.yml)
 
-Work in progress.
+Ransom-Rewind watches an S3 bucket for ransomware-style writes, blocks the
+writer, and rolls the affected objects back to their last clean version. A
+nightly check then restores a sample of objects to prove the rollback works and
+records how long it took.
+
+The project is under development. So far only the scoring of single objects is
+written; the [status](#status) table below shows what exists. The demo runs on
+[LocalStack](https://www.localstack.cloud/), a local AWS emulator, so no AWS
+account is needed. The Terraform will be plain AWS configuration, so the same
+files will also deploy to a real AWS account.
+
+## The problem
+
+Ransomware that reaches a cloud account often uses stolen credentials to
+overwrite files in object storage with encrypted copies. S3 keeps old versions
+when versioning is on, so the data is usually still there, but finding the
+attack and restoring hundreds or thousands of objects by hand takes time, and
+few teams have tested that a restore actually works.
+
+Ransom-Rewind automates the response: notice the suspicious writes soon after
+they happen, stop the writer from doing more damage, put the clean versions
+back, and check on a schedule that recovery works.
+
+## How it works
+
+This is the design the project is working towards. Only the scoring step of
+detection exists so far (see [Status](#status)).
+
+1. **Detection.** The bucket sends an event to EventBridge every time an object
+   is created. A rule passes the event to a Lambda function, which reads the
+   first 64 KiB of the new object and gives it a score (see
+   [Scoring](#scoring)). One suspicious object is only a hint, so the function
+   also counts suspicious writes per principal in a short time window. When the
+   count reaches a set number, it treats the run as an attack and records an
+   incident with the principal and the affected keys.
+2. **Containment.** A Step Functions state machine takes the incident and adds
+   a Deny statement for the writer to the bucket policy, so that principal
+   cannot write to the bucket any more.
+3. **Rollback.** For each affected key, the rollback finds the newest version
+   written before the incident that scores as clean, reads that version, and
+   writes it back as the current version. Objects are never deleted; the
+   encrypted versions stay in the version history for investigation.
+4. **Verification.** Every night a scheduled run restores a random sample of
+   objects into a separate scratch bucket and compares SHA-256 hashes with the
+   originals. It records the recovery time (RTO) and the recovery point (RPO)
+   of each run in DynamoDB. A small status page shows the last verified
+   restore, how long it took, and how many objects were checked.
+
+## Scoring
+
+The detector in [`src/ransom_rewind/detector.py`](src/ransom_rewind/detector.py)
+looks at the first 64 KiB of an object and combines two signals.
+
+**Entropy.** Shannon entropy measures how random the bytes are, from 0 to 8
+bits per byte. Plain text is usually below 5; encrypted data is close to 8.
+Entropy below 6.5 adds nothing. From 6.5 to 7.8 the contribution rises in a
+straight line, and at 7.8 or above it adds the full weight of 0.4.
+
+**File type.** The detector compares the content with the file extension. It
+recognises PDF, zip (also used by `.docx`, `.xlsx` and `.pptx`), PNG, JPEG, GIF
+and gzip by their first bytes, and plain text by a UTF-8 check. It knows the
+extensions `.pdf`, `.docx`, `.xlsx`, `.pptx`, `.zip`, `.png`, `.jpg`, `.jpeg`,
+`.gif`, `.gz`, `.txt`, `.csv`, `.log`, `.md` and `.json`. If the content does
+not match what the extension promises, for example a `.pdf` that does not start
+with `%PDF-`, it adds 0.6. An empty file is never a mismatch.
+
+Two adjustments:
+
+- Compressed formats (PDF, zip, PNG, JPEG, GIF, gzip) already have high entropy
+  when they are intact. If such a file has a valid header, its entropy is not
+  counted.
+- If the extension is not one the detector knows and the content is not
+  recognised as any known type, it adds 0.2 on top of the entropy part. This
+  covers files that ransomware renames, such as `report.pdf.locked`.
+
+The total is capped at 1.0. An object with a score of 0.6 or more is marked
+suspicious. All of these numbers are defaults in `DetectorConfig` and can be
+changed.
+
+### Worked example
+
+Four cases, scored with the default settings. The PDF was made with
+LibreOffice, and the encrypted content is 40,000 random bytes.
+
+| Object | Content | Entropy | File type check | Score | Suspicious |
+| --- | --- | --- | --- | --- | --- |
+| `notes.txt` | meeting notes | 4.58 | match (text) | 0.0 | no |
+| `report.pdf` | a normal PDF | 6.44 | match (pdf) | 0.0 | no |
+| `report.pdf` | encrypted | 8.00 | mismatch (unrecognised data) | 1.0 | yes |
+| `report.pdf.locked` | encrypted | 8.00 | unknown extension | 0.6 | yes |
+
+- `notes.txt` is text with low entropy, so nothing is added.
+- The normal `report.pdf` starts with `%PDF-`, so it matches its extension and
+  its entropy is not counted.
+- The encrypted `report.pdf` no longer starts with `%PDF-`, which adds 0.6, and
+  its entropy of 8.00 adds the full 0.4. The total is 1.0.
+- The encrypted `report.pdf.locked` has an extension the detector does not
+  know, so there is no mismatch to count. Its entropy adds 0.4, and the unknown
+  extension with unrecognised content adds 0.2. The total is 0.6, which is at
+  the threshold, so it is suspicious.
+
+## Status
+
+| Part | Status |
+| --- | --- |
+| Scoring of single objects (entropy and file-type check) with tests | Done |
+| CI: lint and tests on Python 3.11 and 3.12 | Done |
+| Burst rule | Planned |
+| Event parsing and Lambda handler | Planned |
+| Containment (bucket policy Deny) | Planned |
+| Rollback with S3 versioning | Planned |
+| Step Functions orchestration and Terraform | Planned |
+| Ransomware simulator for test buckets | Planned |
+| Nightly restore check with RTO and RPO | Planned |
+| Status page | Planned |
+| Local demo and screenshots | Planned |
+
+The day-by-day plan is in [docs/ROADMAP.md](docs/ROADMAP.md).
+
+## Running the tests
+
+You need Python 3.11 or newer. The tests do not need Docker, LocalStack or an
+AWS account.
+
+```bash
+git clone https://github.com/surya-edict/ransom-rewind.git
+cd ransom-rewind
+python -m venv .venv
+. .venv/bin/activate
+python -m pip install -e ".[dev]"
+make test
+make lint
+```
+
+## Running against the local emulator
+
+Deployment uses LocalStack 4.14.0 in Docker, together with Terraform, the AWS
+CLI and `tflocal`. [docs/local-setup.md](docs/local-setup.md) explains how to
+install and start them, which environment variables to set, and how the
+emulator differs from real AWS. The Terraform files will not contain any
+LocalStack settings, so the same configuration can be applied to a real AWS
+account with plain `terraform`.
+
+## Limits
+
+- The demo and any timings come from LocalStack, not from real AWS. The
+  emulator does not reproduce real latency, throttling, IAM or KMS behaviour,
+  so RTO numbers measured there are emulator numbers.
+- LocalStack stores a bucket policy Deny but does not enforce it. Containment
+  is checked by reading the policy document, not by expecting a write to fail.
+- Detection is based on content. It can miss ransomware that leaves files
+  looking normal, and it can flag unusual but legitimate files such as
+  encrypted backups. That is why one suspicious object is only a hint and the
+  burst rule makes the decision.
+- Rollback depends on S3 versioning being on. Versions that were deleted, or
+  objects that were already encrypted before versioning was enabled, cannot be
+  restored.
+- Blocking the writer stops more writes to that bucket. It does not remove the
+  attacker's access to the rest of the account.
+
+## License
+
+[MIT](LICENSE)

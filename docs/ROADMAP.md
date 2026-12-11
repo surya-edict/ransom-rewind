@@ -4,7 +4,7 @@ One small step per day, about three weeks in total. Each step should leave the
 repository with passing tests and a passing lint check. Tick the box when the
 step is merged to `main`.
 
-Status: Day 1 done.
+Status: Day 2 done.
 
 ## Where things run
 
@@ -31,7 +31,7 @@ Things to keep in mind because of the emulator:
 
 - [x] **Day 1.** Project layout, packaging, Makefile, CI. Entropy and file-type
   scoring in `detector.py` with tests.
-- [ ] **Day 2.** Full README. What the project does, the problem it solves, how
+- [x] **Day 2.** Full README. What the project does, the problem it solves, how
   detection, containment, rollback and verification fit together (in words, a
   diagram comes later), how scoring works with a small worked example, a status
   table that marks which parts exist, how to run the tests, how to run against
