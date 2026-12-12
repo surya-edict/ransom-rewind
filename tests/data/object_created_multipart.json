@@ -1,0 +1,29 @@
+{
+  "version": "0",
+  "id": "35ccb308-21a8-479d-ba4d-02d8c86ac4ae",
+  "detail-type": "Object Created",
+  "source": "aws.s3",
+  "account": "000000000000",
+  "time": "2026-12-12T14:23:12Z",
+  "region": "us-east-1",
+  "resources": [
+    "arn:aws:s3:::rr-capture-1797085362"
+  ],
+  "detail": {
+    "version": "0",
+    "bucket": {
+      "name": "rr-capture-1797085362"
+    },
+    "object": {
+      "key": "backups/large.bin",
+      "size": 9000000,
+      "etag": "56af5f97ffea821a6881ae7cfe778ce6-2",
+      "sequencer": "0062E99A88DC407460",
+      "version-id": "AaJqopKYb6IGceAsZ7bkHq6A..GtWlzb"
+    },
+    "request-id": "df3b6cc1-e154-4a3a-b060-bbba20a3fe19",
+    "requester": "074255357339",
+    "source-ip-address": "127.0.0.1",
+    "reason": "s3:ObjectCreated:CompleteMultipartUpload"
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "version": "0",
+  "id": "6d579c93-1876-408b-a1f2-6cc6ecd035e6",
+  "detail-type": "Object Deleted",
+  "source": "aws.s3",
+  "account": "000000000000",
+  "time": "2026-12-12T14:22:50Z",
+  "region": "us-east-1",
+  "resources": [
+    "arn:aws:s3:::rr-capture-1797085362"
+  ],
+  "detail": {
+    "version": "0",
+    "bucket": {
+      "name": "rr-capture-1797085362"
+    },
+    "object": {
+      "key": "notes.txt",
+      "etag": "d41d8cd98f00b204e9800998ecf8427e",
+      "sequencer": "0062E99A88DC407460",
+      "version-id": "AaJqopKVDQ5uHjhDD7M9zzdrz8KDipUb"
+    },
+    "request-id": "a8946184-136d-45ba-84b0-ca463f480ec6",
+    "requester": "074255357339",
+    "source-ip-address": "127.0.0.1",
+    "reason": "DeleteObject",
+    "deletion-type": "Delete Marker Created"
+  }
+}

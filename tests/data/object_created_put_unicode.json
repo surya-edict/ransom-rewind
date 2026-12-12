@@ -1,0 +1,29 @@
+{
+  "version": "0",
+  "id": "73330d2e-7131-4aa7-85a7-ffc1cd8b2c3d",
+  "detail-type": "Object Created",
+  "source": "aws.s3",
+  "account": "000000000000",
+  "time": "2026-12-12T14:23:12Z",
+  "region": "us-east-1",
+  "resources": [
+    "arn:aws:s3:::rr-capture-1797085362"
+  ],
+  "detail": {
+    "version": "0",
+    "bucket": {
+      "name": "rr-capture-1797085362"
+    },
+    "object": {
+      "key": "backups/d%C3%ADa-1.bin",
+      "size": 6000000,
+      "etag": "f3b96b7b8f2df7d41cc350150bc45f8a",
+      "sequencer": "0062E99A88DC407460",
+      "version-id": "AaJqopKXk7ez2NSVazKqIKov7c.KLxcz"
+    },
+    "request-id": "5f6636ed-9de6-4231-855a-f63f423334ca",
+    "requester": "074255357339",
+    "source-ip-address": "127.0.0.1",
+    "reason": "PutObject"
+  }
+}

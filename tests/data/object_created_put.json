@@ -1,0 +1,29 @@
+{
+  "version": "0",
+  "id": "54053e88-6387-455b-b5d2-d930fbf74247",
+  "detail-type": "Object Created",
+  "source": "aws.s3",
+  "account": "000000000000",
+  "time": "2026-12-12T14:22:48Z",
+  "region": "us-east-1",
+  "resources": [
+    "arn:aws:s3:::rr-capture-1797085362"
+  ],
+  "detail": {
+    "version": "0",
+    "bucket": {
+      "name": "rr-capture-1797085362"
+    },
+    "object": {
+      "key": "finance/q3%20report.pdf",
+      "size": 18,
+      "etag": "f2b6df39099bb4eb5d30e7e7fa0e8ba6",
+      "sequencer": "0062E99A88DC407460",
+      "version-id": "AaJqopKTMIFR0FUO.59bFpihrLdnJolZ"
+    },
+    "request-id": "b0e1ee60-3e95-4261-8e5f-84e034c9ff86",
+    "requester": "074255357339",
+    "source-ip-address": "127.0.0.1",
+    "reason": "PutObject"
+  }
+}

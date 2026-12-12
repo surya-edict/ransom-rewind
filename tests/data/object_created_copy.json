@@ -1,0 +1,29 @@
+{
+  "version": "0",
+  "id": "477e8261-8cdb-45d1-816a-b49126d09a39",
+  "detail-type": "Object Created",
+  "source": "aws.s3",
+  "account": "000000000000",
+  "time": "2026-12-12T14:23:11Z",
+  "region": "us-east-1",
+  "resources": [
+    "arn:aws:s3:::rr-capture-1797085362"
+  ],
+  "detail": {
+    "version": "0",
+    "bucket": {
+      "name": "rr-capture-1797085362"
+    },
+    "object": {
+      "key": "archive/q3%2Breport%20%28copy%29.pdf",
+      "size": 18,
+      "etag": "f2b6df39099bb4eb5d30e7e7fa0e8ba6",
+      "sequencer": "0062E99A88DC407460",
+      "version-id": "AaJqopKWZ70.srUy2omx3W3tI8jimAfG"
+    },
+    "request-id": "4cdb49d3-611d-4e98-917c-2f62c27db3e7",
+    "requester": "074255357339",
+    "source-ip-address": "127.0.0.1",
+    "reason": "CopyObject"
+  }
+}

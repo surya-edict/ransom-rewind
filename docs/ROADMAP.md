@@ -4,7 +4,7 @@ One small step per day, about three weeks in total. Each step should leave the
 repository with passing tests and a passing lint check. Tick the box when the
 step is merged to `main`.
 
-Status: Day 3 done.
+Status: Day 4 done.
 
 ## Where things run
 
@@ -39,7 +39,7 @@ Things to keep in mind because of the emulator:
 - [x] **Day 3.** Burst rule in `burst.py`. Count suspicious writes per principal
   inside a time window and fire at N. Pure Python, with tests for window edges,
   several principals, and expiry of old events.
-- [ ] **Day 4.** Event parsing in `events.py`. Turn an EventBridge "Object
+- [x] **Day 4.** Event parsing in `events.py`. Turn an EventBridge "Object
   Created" event into a small dataclass (bucket, key, version id, size,
   requester). Tests use sample events saved in `tests/data/`, copied from a real
   event captured on LocalStack.

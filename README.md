@@ -7,8 +7,9 @@ writer, and rolls the affected objects back to their last clean version. A
 nightly check then restores a sample of objects to prove the rollback works and
 records how long it took.
 
-The project is under development. So far the scoring of single objects and the
-burst rule are written; the [status](#status) table below shows what exists.
+The project is under development. So far the scoring of single objects, the
+burst rule and the parsing of S3 events are written; the [status](#status)
+table below shows what exists.
 The demo runs on [LocalStack](https://www.localstack.cloud/), a local AWS
 emulator, so no AWS account is needed. The Terraform will be plain AWS
 configuration, so the same files will also deploy to a real AWS account.
@@ -27,8 +28,8 @@ back, and check on a schedule that recovery works.
 
 ## How it works
 
-This is the design the project is working towards. Only the scoring and burst
-steps of detection exist so far (see [Status](#status)).
+This is the design the project is working towards. Only the event parsing,
+scoring and burst steps of detection exist so far (see [Status](#status)).
 
 1. **Detection.** The bucket sends an event to EventBridge every time an object
    is created. A rule passes the event to a Lambda function, which reads the
@@ -125,6 +126,25 @@ writes in 60 seconds, set in `BurstConfig`.
 For now the counts are kept in memory. Keeping them in DynamoDB between Lambda
 calls is on the roadmap.
 
+## Event parsing
+
+[`src/ransom_rewind/events.py`](src/ransom_rewind/events.py) turns the
+EventBridge "Object Created" event into an `ObjectCreated` dataclass with the
+bucket, key, version id, size, requester, reason and event time. Other S3 event
+types, such as "Object Deleted", raise `NotObjectCreated` so the handler can
+skip them; anything else that cannot be used raises `EventError`.
+
+The sample events in [`tests/data/`](tests/data/) were captured from
+LocalStack 4.14.0 by routing a bucket's events through an EventBridge rule to
+an SQS queue. Two things showed up there:
+
+- Keys are percent-encoded, so `finance/q3 report.pdf` arrives as
+  `finance/q3%20report.pdf`. The parser decodes the key and keeps the original
+  in `raw_key`. Reports about real AWS differ on whether EventBridge encodes
+  keys, so decoding can be turned off with `decode_key=False`.
+- A multipart upload has the reason `s3:ObjectCreated:CompleteMultipartUpload`
+  instead of `CompleteMultipartUpload`. The parser removes the prefix.
+
 ## Status
 
 | Part | Status |
@@ -132,7 +152,8 @@ calls is on the roadmap.
 | Scoring of single objects (entropy and file-type check) with tests | Done |
 | CI: lint and tests on Python 3.11 and 3.12 | Done |
 | Burst rule (suspicious writes per principal in a time window) with tests | Done |
-| Event parsing and Lambda handler | Planned |
+| Parsing of EventBridge "Object Created" events with tests | Done |
+| Lambda handler | Planned |
 | Containment (bucket policy Deny) | Planned |
 | Rollback with S3 versioning | Planned |
 | Step Functions orchestration and Terraform | Planned |
