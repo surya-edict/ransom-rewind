@@ -4,7 +4,7 @@ One small step per day, about three weeks in total. Each step should leave the
 repository with passing tests and a passing lint check. Tick the box when the
 step is merged to `main`.
 
-Status: Day 2 done.
+Status: Day 3 done.
 
 ## Where things run
 
@@ -36,7 +36,7 @@ Things to keep in mind because of the emulator:
   diagram comes later), how scoring works with a small worked example, a status
   table that marks which parts exist, how to run the tests, how to run against
   the local emulator, and a short "limits" section. No screenshots yet.
-- [ ] **Day 3.** Burst rule in `burst.py`. Count suspicious writes per principal
+- [x] **Day 3.** Burst rule in `burst.py`. Count suspicious writes per principal
   inside a time window and fire at N. Pure Python, with tests for window edges,
   several principals, and expiry of old events.
 - [ ] **Day 4.** Event parsing in `events.py`. Turn an EventBridge "Object

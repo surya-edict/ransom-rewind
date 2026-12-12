@@ -7,11 +7,11 @@ writer, and rolls the affected objects back to their last clean version. A
 nightly check then restores a sample of objects to prove the rollback works and
 records how long it took.
 
-The project is under development. So far only the scoring of single objects is
-written; the [status](#status) table below shows what exists. The demo runs on
-[LocalStack](https://www.localstack.cloud/), a local AWS emulator, so no AWS
-account is needed. The Terraform will be plain AWS configuration, so the same
-files will also deploy to a real AWS account.
+The project is under development. So far the scoring of single objects and the
+burst rule are written; the [status](#status) table below shows what exists.
+The demo runs on [LocalStack](https://www.localstack.cloud/), a local AWS
+emulator, so no AWS account is needed. The Terraform will be plain AWS
+configuration, so the same files will also deploy to a real AWS account.
 
 ## The problem
 
@@ -27,8 +27,8 @@ back, and check on a schedule that recovery works.
 
 ## How it works
 
-This is the design the project is working towards. Only the scoring step of
-detection exists so far (see [Status](#status)).
+This is the design the project is working towards. Only the scoring and burst
+steps of detection exist so far (see [Status](#status)).
 
 1. **Detection.** The bucket sends an event to EventBridge every time an object
    is created. A rule passes the event to a Lambda function, which reads the
@@ -103,13 +103,35 @@ LibreOffice, and the encrypted content is 40,000 random bytes.
   extension with unrecognised content adds 0.2. The total is 0.6, which is at
   the threshold, so it is suspicious.
 
+## Burst rule
+
+One suspicious object is not enough to act on. The burst rule in
+[`src/ransom_rewind/burst.py`](src/ransom_rewind/burst.py) counts suspicious
+writes per principal (the `requester` of the S3 event) inside a sliding time
+window, and fires when the count reaches a set number. The defaults are 10
+writes in 60 seconds, set in `BurstConfig`.
+
+- Only distinct keys count. A tool that rewrites the same file over and over
+  counts once.
+- A write counts while it is younger than the window. A write exactly one
+  window old has expired.
+- Events can arrive a little out of order. A late event still counts if it is
+  inside the window of the newest event seen for that principal; an older one
+  is ignored.
+- When the rule fires it returns the principal, the affected keys, and the
+  time of the first and last write. The counter for that principal then starts
+  again from zero.
+
+For now the counts are kept in memory. Keeping them in DynamoDB between Lambda
+calls is on the roadmap.
+
 ## Status
 
 | Part | Status |
 | --- | --- |
 | Scoring of single objects (entropy and file-type check) with tests | Done |
 | CI: lint and tests on Python 3.11 and 3.12 | Done |
-| Burst rule | Planned |
+| Burst rule (suspicious writes per principal in a time window) with tests | Done |
 | Event parsing and Lambda handler | Planned |
 | Containment (bucket policy Deny) | Planned |
 | Rollback with S3 versioning | Planned |
