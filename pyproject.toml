@@ -10,10 +10,13 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "Surya Pratap Singh" }]
+# The Lambda Python runtime ships boto3, so it is not bundled with the code.
 dependencies = []
 
 [project.optional-dependencies]
 dev = [
+    "boto3>=1.34",
+    "moto[s3]>=5.0",
     "pytest>=8.0",
     "ruff>=0.6",
 ]
