@@ -8,8 +8,8 @@ nightly check then restores a sample of objects to prove the rollback works and
 records how long it took.
 
 The project is under development. So far the scoring of single objects, the
-burst rule and the parsing of S3 events are written; the [status](#status)
-table below shows what exists.
+burst rule, the parsing of S3 events and the Lambda handler that scores each
+new object are written; the [status](#status) table below shows what exists.
 The demo runs on [LocalStack](https://www.localstack.cloud/), a local AWS
 emulator, so no AWS account is needed. The Terraform will be plain AWS
 configuration, so the same files will also deploy to a real AWS account.
@@ -28,8 +28,9 @@ back, and check on a schedule that recovery works.
 
 ## How it works
 
-This is the design the project is working towards. Only the event parsing,
-scoring and burst steps of detection exist so far (see [Status](#status)).
+This is the design the project is working towards. Only the detection parts
+exist so far: event parsing, the handler that scores each new object, and the
+burst rule, which is not yet connected to the handler (see [Status](#status)).
 
 1. **Detection.** The bucket sends an event to EventBridge every time an object
    is created. A rule passes the event to a Lambda function, which reads the
@@ -145,6 +146,36 @@ an SQS queue. Two things showed up there:
 - A multipart upload has the reason `s3:ObjectCreated:CompleteMultipartUpload`
   instead of `CompleteMultipartUpload`. The parser removes the prefix.
 
+## Lambda handler
+
+[`src/ransom_rewind/handler.py`](src/ransom_rewind/handler.py) is the Lambda
+entry point (`ransom_rewind.handler.lambda_handler`). For each event it:
+
+1. parses the event with `parse_object_created`;
+2. reads the first 64 KiB of the object with a ranged GET
+   (`Range: bytes=0-65535`), so a large upload costs no more to check than a
+   small one;
+3. scores those bytes with the detector and returns the result as JSON, with
+   the bucket, key, version id, requester, score, reasons and the number of
+   bytes read. Suspicious results are logged at warning level, others at info.
+
+Details:
+
+- The GET asks for the version id named in the event. If the object was
+  overwritten in the meantime, the handler still scores the write the event is
+  about; the newer write has its own event.
+- An empty object is scored without a GET, because S3 answers a ranged GET on
+  an empty object with `InvalidRange`.
+- If the object or version no longer exists, the result has the status
+  `skipped`. Other S3 event types get `ignored`. A malformed event raises
+  `EventError`, so it shows up as a Lambda error instead of passing silently.
+- The decoded key is tried first. If no object has that name, the key exactly
+  as sent in the event is tried, which covers keys that really contain `%`.
+
+The handler does not act on the score yet. Keeping burst counts in DynamoDB and
+raising an incident are the next steps. The tests use moto; the same code was
+also run against a versioned bucket on LocalStack 4.14.0.
+
 ## Status
 
 | Part | Status |
@@ -153,7 +184,8 @@ an SQS queue. Two things showed up there:
 | CI: lint and tests on Python 3.11 and 3.12 | Done |
 | Burst rule (suspicious writes per principal in a time window) with tests | Done |
 | Parsing of EventBridge "Object Created" events with tests | Done |
-| Lambda handler | Planned |
+| Lambda handler: ranged read and scoring of each new object, with tests | Done |
+| Burst state in DynamoDB, incidents from the handler | Planned |
 | Containment (bucket policy Deny) | Planned |
 | Rollback with S3 versioning | Planned |
 | Step Functions orchestration and Terraform | Planned |
