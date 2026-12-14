@@ -20,8 +20,9 @@ Choices worth knowing about:
 * Other S3 event types are ``ignored``. A malformed event raises ``EventError``
   so that it shows up in the Lambda error metrics instead of passing silently.
 
-The handler returns the result and does not act on it yet. Keeping burst state
-between calls and raising incidents are later steps on the roadmap.
+The handler returns the result and does not act on it yet. Passing suspicious
+writes to the burst store (``burst_store``) and raising incidents is the next
+step on the roadmap.
 """
 
 from __future__ import annotations

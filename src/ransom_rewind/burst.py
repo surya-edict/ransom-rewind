@@ -18,8 +18,9 @@ Rules:
 * When the rule fires, the principal's counted writes are cleared. Another
   burst needs another ``threshold`` writes.
 
-Everything here is plain Python and keeps its state in memory. Keeping the
-state between Lambda calls is a later step.
+Everything here is plain Python and keeps its state in memory.
+``burst_store.DynamoBurstStore`` applies the same rules with the state kept in
+DynamoDB, so that it survives between Lambda calls.
 """
 
 from __future__ import annotations
@@ -62,7 +63,14 @@ class Burst:
 
 
 @dataclass
-class _PrincipalWindow:
+class PrincipalWindow:
+    """The counted writes and the clock of one principal.
+
+    ``BurstDetector`` keeps one of these per principal in memory. The DynamoDB
+    store in ``burst_store`` loads one from a table item, calls ``record`` and
+    saves it back, so both follow exactly the same rules.
+    """
+
     # key -> time of the newest suspicious write to that key
     writes: dict[str, datetime] = field(default_factory=dict)
     clock: datetime | None = None
@@ -70,6 +78,34 @@ class _PrincipalWindow:
     def expire(self, now: datetime, window: timedelta) -> None:
         cutoff = now - window
         self.writes = {k: t for k, t in self.writes.items() if t > cutoff}
+
+    def record(self, principal: str, key: str, at: datetime, config: BurstConfig) -> Burst | None:
+        """Count one suspicious write. Returns a ``Burst`` when the rule fires."""
+        now = at if self.clock is None else max(self.clock, at)
+        self.clock = now
+
+        # A late event that is already outside the window is ignored.
+        if now - at >= config.window:
+            self.expire(now, config.window)
+            return None
+
+        previous = self.writes.get(key)
+        if previous is None or at > previous:
+            self.writes[key] = at
+        self.expire(now, config.window)
+
+        if len(self.writes) < config.threshold:
+            return None
+
+        ordered = sorted(self.writes.items(), key=lambda item: (item[1], item[0]))
+        burst = Burst(
+            principal=principal,
+            keys=tuple(k for k, _ in ordered),
+            first_seen=ordered[0][1],
+            last_seen=ordered[-1][1],
+        )
+        self.writes.clear()
+        return burst
 
 
 class BurstDetector:
@@ -85,36 +121,12 @@ class BurstDetector:
 
     def __init__(self, config: BurstConfig | None = None) -> None:
         self.config = config or BurstConfig()
-        self._windows: dict[str, _PrincipalWindow] = {}
+        self._windows: dict[str, PrincipalWindow] = {}
 
     def record(self, principal: str, key: str, at: datetime) -> Burst | None:
         """Count one suspicious write. Returns a ``Burst`` when the rule fires."""
-        state = self._windows.setdefault(principal, _PrincipalWindow())
-        now = at if state.clock is None else max(state.clock, at)
-        state.clock = now
-
-        # A late event that is already outside the window is ignored.
-        if now - at >= self.config.window:
-            state.expire(now, self.config.window)
-            return None
-
-        previous = state.writes.get(key)
-        if previous is None or at > previous:
-            state.writes[key] = at
-        state.expire(now, self.config.window)
-
-        if len(state.writes) < self.config.threshold:
-            return None
-
-        ordered = sorted(state.writes.items(), key=lambda item: (item[1], item[0]))
-        burst = Burst(
-            principal=principal,
-            keys=tuple(k for k, _ in ordered),
-            first_seen=ordered[0][1],
-            last_seen=ordered[-1][1],
-        )
-        state.writes.clear()
-        return burst
+        state = self._windows.setdefault(principal, PrincipalWindow())
+        return state.record(principal, key, at, self.config)
 
     def record_many(self, writes: Iterable[tuple[str, str, datetime]]) -> list[Burst]:
         """Record ``(principal, key, at)`` tuples in order and return every burst."""
