@@ -4,7 +4,7 @@ One small step per day, about three weeks in total. Each step should leave the
 repository with passing tests and a passing lint check. Tick the box when the
 step is merged to `main`.
 
-Status: Day 5 done.
+Status: Day 6 done.
 
 ## Where things run
 
@@ -45,7 +45,7 @@ Things to keep in mind because of the emulator:
   event captured on LocalStack.
 - [x] **Day 5.** Lambda handler in `handler.py`. Read the first bytes of the new
   object with a ranged GET, score it, and return the result. Tests use moto.
-- [ ] **Day 6.** Keep burst state between Lambda calls in DynamoDB (conditional
+- [x] **Day 6.** Keep burst state between Lambda calls in DynamoDB (conditional
   writes, TTL on old events). Tests use moto.
 - [ ] **Day 7.** Wire the handler to the burst rule. A burst returns an
   "incident" payload with the principal and the affected keys.

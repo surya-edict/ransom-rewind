@@ -8,8 +8,8 @@ nightly check then restores a sample of objects to prove the rollback works and
 records how long it took.
 
 The project is under development. So far the scoring of single objects, the
-burst rule, the parsing of S3 events and the Lambda handler that scores each
-new object are written; the [status](#status) table below shows what exists.
+burst rule with its state in DynamoDB, the parsing of S3 events and the Lambda
+handler that scores each new object are written; the [status](#status) table below shows what exists.
 The demo runs on [LocalStack](https://www.localstack.cloud/), a local AWS
 emulator, so no AWS account is needed. The Terraform will be plain AWS
 configuration, so the same files will also deploy to a real AWS account.
@@ -30,7 +30,7 @@ back, and check on a schedule that recovery works.
 
 This is the design the project is working towards. Only the detection parts
 exist so far: event parsing, the handler that scores each new object, and the
-burst rule, which is not yet connected to the handler (see [Status](#status)).
+burst rule with its DynamoDB state, which is not yet connected to the handler (see [Status](#status)).
 
 1. **Detection.** The bucket sends an event to EventBridge every time an object
    is created. A rule passes the event to a Lambda function, which reads the
@@ -124,8 +124,27 @@ writes in 60 seconds, set in `BurstConfig`.
   time of the first and last write. The counter for that principal then starts
   again from zero.
 
-For now the counts are kept in memory. Keeping them in DynamoDB between Lambda
-calls is on the roadmap.
+`BurstDetector` keeps the counts in memory, which is enough for tests but not
+for Lambda, where several execution environments run side by side and any of
+them can be recycled. [`src/ransom_rewind/burst_store.py`](src/ransom_rewind/burst_store.py)
+applies the same rule with the counts kept in a DynamoDB table:
+
+- One item per principal (partition key `principal`) holds the counted keys
+  with their write times, the newest event time seen, a version number and an
+  `expires_at` attribute.
+- Each call reads the item with a consistent read, applies the rule and writes
+  the item back only if the version has not changed since the read. If another
+  call got there first, it reads again and retries, up to five times, then
+  raises `BurstStateConflict` so that Lambda retries the event. No write is
+  lost, and a burst is returned to exactly one caller.
+- `expires_at` is the end of the window plus one hour and is meant as the
+  table's TTL attribute, so DynamoDB removes the items of principals that went
+  quiet. TTL deletion can lag; an expired item that is still there does no
+  harm, because the rule ignores writes outside the window.
+
+The tests check that the table version gives the same bursts as the in-memory
+rule for a long mixed sequence, and simulate concurrent calls by writing from a
+second client just before the first one saves.
 
 ## Event parsing
 
@@ -172,8 +191,8 @@ Details:
 - The decoded key is tried first. If no object has that name, the key exactly
   as sent in the event is tried, which covers keys that really contain `%`.
 
-The handler does not act on the score yet. Keeping burst counts in DynamoDB and
-raising an incident are the next steps. The tests use moto; the same code was
+The handler does not act on the score yet. Passing suspicious writes to the
+DynamoDB burst store and raising an incident is the next step. The tests use moto; the same code was
 also run against a versioned bucket on LocalStack 4.14.0.
 
 ## Status
@@ -185,7 +204,8 @@ also run against a versioned bucket on LocalStack 4.14.0.
 | Burst rule (suspicious writes per principal in a time window) with tests | Done |
 | Parsing of EventBridge "Object Created" events with tests | Done |
 | Lambda handler: ranged read and scoring of each new object, with tests | Done |
-| Burst state in DynamoDB, incidents from the handler | Planned |
+| Burst state in DynamoDB with conditional writes and TTL, with tests | Done |
+| Incidents raised by the handler | Planned |
 | Containment (bucket policy Deny) | Planned |
 | Rollback with S3 versioning | Planned |
 | Step Functions orchestration and Terraform | Planned |
