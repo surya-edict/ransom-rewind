@@ -7,9 +7,11 @@ writer, and rolls the affected objects back to their last clean version. A
 nightly check then restores a sample of objects to prove the rollback works and
 records how long it took.
 
-The project is under development. So far the scoring of single objects, the
-burst rule with its state in DynamoDB, the parsing of S3 events and the Lambda
-handler that scores each new object are written; the [status](#status) table below shows what exists.
+The project is under development. So far the detection side is written: the
+scoring of single objects, the parsing of S3 events, and the Lambda handler
+that scores each new object and raises an incident when the burst rule, with
+its state in DynamoDB, fires. The [status](#status) table below shows what
+exists.
 The demo runs on [LocalStack](https://www.localstack.cloud/), a local AWS
 emulator, so no AWS account is needed. The Terraform will be plain AWS
 configuration, so the same files will also deploy to a real AWS account.
@@ -28,9 +30,10 @@ back, and check on a schedule that recovery works.
 
 ## How it works
 
-This is the design the project is working towards. Only the detection parts
-exist so far: event parsing, the handler that scores each new object, and the
-burst rule with its DynamoDB state, which is not yet connected to the handler (see [Status](#status)).
+This is the design the project is working towards. Only detection exists so
+far: the handler scores each new object, counts suspicious writes in DynamoDB
+and returns an incident when the burst rule fires. Containment, rollback and
+verification are not written yet (see [Status](#status)).
 
 1. **Detection.** The bucket sends an event to EventBridge every time an object
    is created. A rule passes the event to a Lambda function, which reads the
@@ -191,9 +194,53 @@ Details:
 - The decoded key is tried first. If no object has that name, the key exactly
   as sent in the event is tried, which covers keys that really contain `%`.
 
-The handler does not act on the score yet. Passing suspicious writes to the
-DynamoDB burst store and raising an incident is the next step. The tests use moto; the same code was
-also run against a versioned bucket on LocalStack 4.14.0.
+A suspicious result is then passed to the burst rule, as described in
+[Incidents](#incidents). The tests use moto; the scoring path was also run
+against a versioned bucket on LocalStack 4.14.0.
+
+## Incidents
+
+When the handler scores a write as suspicious, it counts it with the burst
+rule under the event's `requester`. The object is counted as `bucket/key`, so
+writes to two buckets by the same principal add up to one attack, and the
+incident still says which bucket each key is in. Clean, skipped and ignored
+events are never counted. When the rule fires, the result carries an
+`incident` built by [`src/ransom_rewind/incident.py`](src/ransom_rewind/incident.py):
+
+```json
+{
+  "incident_id": "inc-3490142ef8f8b7df53e7",
+  "principal": "arn:aws:iam::111122223333:user/backup",
+  "account": "111122223333",
+  "region": "us-east-1",
+  "buckets": ["data"],
+  "object_count": 10,
+  "objects": [{"bucket": "data", "key": "finance/q3 report.pdf"}],
+  "started_at": "2026-12-15T10:00:00Z",
+  "last_write_at": "2026-12-15T10:00:41Z",
+  "trigger_event_id": "54053e88-6387-455b-b5d2-d930fbf74247"
+}
+```
+
+The `objects` list is shortened here. It holds every counted object in the
+order of the writes; in this example the other nine are
+`finance/file-01.xlsx` to `finance/file-09.xlsx`.
+
+- `started_at` is the time of the first counted write. Rollback will look for
+  versions written before it.
+- `incident_id` is a hash of the principal, the start time and the objects, so
+  the same burst always gets the same id. That makes it safe to use as the Step
+  Functions execution name later: a second start with the same name is
+  rejected rather than running the response twice.
+- The incident is also logged at error level as JSON, so a log-based alarm can
+  match it.
+
+In Lambda the burst state lives in the DynamoDB table named by the
+`BURST_TABLE` environment variable. `BURST_THRESHOLD` and
+`BURST_WINDOW_SECONDS` change the rule (10 writes in 60 seconds by default);
+a bad value makes the invocation fail with a clear error instead of being
+ignored. Without `BURST_TABLE` the handler only scores objects, and every
+suspicious result logs a warning that writes are not being counted.
 
 ## Status
 
@@ -205,7 +252,7 @@ also run against a versioned bucket on LocalStack 4.14.0.
 | Parsing of EventBridge "Object Created" events with tests | Done |
 | Lambda handler: ranged read and scoring of each new object, with tests | Done |
 | Burst state in DynamoDB with conditional writes and TTL, with tests | Done |
-| Incidents raised by the handler | Planned |
+| Incidents raised by the handler when the burst rule fires, with tests | Done |
 | Containment (bucket policy Deny) | Planned |
 | Rollback with S3 versioning | Planned |
 | Step Functions orchestration and Terraform | Planned |
