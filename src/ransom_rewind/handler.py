@@ -20,31 +20,46 @@ Choices worth knowing about:
 * Other S3 event types are ``ignored``. A malformed event raises ``EventError``
   so that it shows up in the Lambda error metrics instead of passing silently.
 
-The handler returns the result and does not act on it yet. Passing suspicious
-writes to the burst store (``burst_store``) and raising incidents is the next
-step on the roadmap.
+Suspicious writes are passed to the burst rule as ``bucket/key`` references,
+counted per requester. When the rule fires, the result carries an ``Incident``
+(``incident.py``) with the principal and the affected objects. In Lambda the
+rule keeps its state in the DynamoDB table named by ``BURST_TABLE``; see
+``lambda_handler`` for the environment variables. Clean, skipped and ignored
+events are never counted.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import math
+import os
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime, timedelta
 from enum import StrEnum
-from typing import Any
+from typing import Any, Protocol
 
 import boto3
 from botocore.exceptions import ClientError
 
+from ransom_rewind.burst import Burst, BurstConfig
+from ransom_rewind.burst_store import DynamoBurstStore
 from ransom_rewind.detector import DetectorConfig, Score, score_object
 from ransom_rewind.events import NotObjectCreated, ObjectCreated, parse_object_created
+from ransom_rewind.incident import Incident, ObjectRef, incident_from_burst
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
 # Error codes S3 uses when the key or the requested version does not exist.
 _MISSING_CODES = frozenset({"NoSuchKey", "NoSuchVersion", "404"})
+
+
+class BurstRecorder(Protocol):
+    """Anything that applies the burst rule: ``BurstDetector`` or ``DynamoBurstStore``."""
+
+    def record(self, principal: str, key: str, at: datetime) -> Burst | None: ...
 
 
 class Status(StrEnum):
@@ -71,11 +86,14 @@ class ScoredObject:
     detected_kind: str | None = None
     signature: str | None = None
     reasons: tuple[str, ...] = field(default_factory=tuple)
+    counted: bool = False
+    incident: Incident | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data["status"] = str(self.status)
         data["reasons"] = list(self.reasons)
+        data["incident"] = self.incident.to_dict() if self.incident else None
         return data
 
 
@@ -143,8 +161,31 @@ def _result(event: ObjectCreated, key: str, data: bytes, score: Score) -> Scored
     )
 
 
-def handle(event: Mapping[str, Any], s3: Any, config: DetectorConfig | None = None) -> ScoredObject:
-    """Parse one EventBridge event, read the start of the object and score it."""
+def _count(created: ObjectCreated, key: str, burst: BurstRecorder) -> Incident | None:
+    """Count one suspicious write. Returns an incident when the burst rule fires."""
+    ref = str(ObjectRef(created.bucket, key))
+    fired = burst.record(created.requester, ref, created.time)
+    if fired is None:
+        return None
+    return incident_from_burst(
+        fired,
+        account=created.account,
+        region=created.region,
+        trigger_event_id=created.event_id,
+    )
+
+
+def handle(
+    event: Mapping[str, Any],
+    s3: Any,
+    config: DetectorConfig | None = None,
+    burst: BurstRecorder | None = None,
+) -> ScoredObject:
+    """Parse one EventBridge event, read the start of the object and score it.
+
+    With ``burst`` given, a suspicious write is counted and the result carries
+    an incident when the rule fires. Without it the object is only scored.
+    """
     cfg = config or DetectorConfig()
     try:
         created = parse_object_created(event)
@@ -167,10 +208,14 @@ def handle(event: Mapping[str, Any], s3: Any, config: DetectorConfig | None = No
                 size=created.size,
             )
 
-    return _result(created, key, data, score_object(key, data, cfg))
+    result = _result(created, key, data, score_object(key, data, cfg))
+    if not result.suspicious or burst is None:
+        return result
+    return replace(result, counted=True, incident=_count(created, key, burst))
 
 
 _s3_client: Any = None
+_burst_store: BurstRecorder | None = None
 
 
 def _client() -> Any:
@@ -181,11 +226,60 @@ def _client() -> Any:
     return _s3_client
 
 
+def _positive_number(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a number, got {raw!r}") from exc
+    if not (math.isfinite(value) and value > 0):
+        raise ValueError(f"{name} must be a finite number above zero, got {raw!r}")
+    return value
+
+
+def burst_config_from_env() -> BurstConfig:
+    """Read ``BURST_THRESHOLD`` and ``BURST_WINDOW_SECONDS``, falling back to the defaults."""
+    defaults = BurstConfig()
+    threshold = _positive_number("BURST_THRESHOLD", defaults.threshold)
+    if threshold != int(threshold):
+        raise ValueError(f"BURST_THRESHOLD must be a whole number, got {threshold}")
+    window = _positive_number("BURST_WINDOW_SECONDS", defaults.window.total_seconds())
+    return BurstConfig(threshold=int(threshold), window=timedelta(seconds=window))
+
+
+def _burst() -> BurstRecorder | None:
+    # Built once per execution environment, like the S3 client.
+    global _burst_store
+    if _burst_store is None:
+        table = os.environ.get("BURST_TABLE", "").strip()
+        if not table:
+            return None
+        _burst_store = DynamoBurstStore(table, config=burst_config_from_env())
+    return _burst_store
+
+
 def lambda_handler(event: Mapping[str, Any], context: Any = None) -> dict[str, Any]:
-    result = handle(event, _client())
+    """Score the object and, if ``BURST_TABLE`` is set, apply the burst rule.
+
+    Environment variables:
+
+    * ``BURST_TABLE``: DynamoDB table for the burst state. Without it the
+      handler only scores objects and never raises an incident, and every
+      suspicious result says so in the log.
+    * ``BURST_THRESHOLD`` and ``BURST_WINDOW_SECONDS``: the burst rule, 10
+      writes in 60 seconds by default.
+    """
+    burst = _burst()
+    result = handle(event, _client(), burst=burst)
     payload = result.to_dict()
     if result.suspicious:
         logger.warning(json.dumps(payload))
     else:
         logger.info(json.dumps(payload))
+    if result.suspicious and burst is None:
+        logger.warning("BURST_TABLE is not set; suspicious writes are not being counted")
+    if result.incident is not None:
+        logger.error(json.dumps({"incident": payload["incident"]}))
     return payload

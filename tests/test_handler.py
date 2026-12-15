@@ -1,5 +1,6 @@
 import json
 import random
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import boto3
@@ -8,6 +9,8 @@ from botocore.exceptions import ClientError
 from moto import mock_aws
 
 from ransom_rewind import handler
+from ransom_rewind.burst import BurstConfig, BurstDetector
+from ransom_rewind.burst_store import DynamoBurstStore
 from ransom_rewind.detector import DetectorConfig
 from ransom_rewind.events import EventError
 from ransom_rewind.handler import ObjectMissing, Status, handle, read_head
@@ -268,6 +271,7 @@ def test_read_head_raises_object_missing(s3):
 
 def test_lambda_handler_returns_json(s3, monkeypatch):
     monkeypatch.setattr(handler, "_s3_client", s3)
+    monkeypatch.setattr(handler, "_burst_store", BurstDetector())
     payload = handler.lambda_handler(event_for(s3, "finance/report.pdf", random_bytes(4096)))
     assert json.loads(json.dumps(payload)) == payload
     assert payload["status"] == "scored"
@@ -283,9 +287,207 @@ def test_lambda_handler_creates_client_once(s3, monkeypatch):
 
 def test_lambda_handler_logs_suspicious_as_warning(s3, monkeypatch, caplog):
     monkeypatch.setattr(handler, "_s3_client", s3)
+    monkeypatch.setattr(handler, "_burst_store", BurstDetector())
     with caplog.at_level("INFO", logger="ransom_rewind.handler"):
         handler.lambda_handler(event_for(s3, "a.pdf", random_bytes(4096)))
         handler.lambda_handler(event_for(s3, "b.txt", NOTES))
     levels = [record.levelname for record in caplog.records]
     assert levels == ["WARNING", "INFO"]
     assert json.loads(caplog.records[0].getMessage())["key"] == "a.pdf"
+
+
+# --- burst rule and incidents ---
+
+BURST_TABLE = "rr-burst-state"
+
+
+def suspicious_event(s3, key: str, requester: str, seconds: float, seed: int = 7):
+    body = random_bytes(4096, seed)
+    event = make_event(key, put(s3, key, body), len(body))
+    event["detail"]["requester"] = requester
+    event["time"] = f"2026-12-15T10:00:{seconds:02.0f}Z"
+    event["id"] = f"event-{key}"
+    return event
+
+
+def clean_event(s3, key: str, requester: str):
+    event = event_for(s3, key, NOTES)
+    event["detail"]["requester"] = requester
+    return event
+
+
+def detector(threshold: int = 3) -> BurstDetector:
+    return BurstDetector(BurstConfig(threshold=threshold, window=timedelta(seconds=60)))
+
+
+def test_suspicious_write_is_counted(s3):
+    burst = detector()
+    result = handle(suspicious_event(s3, "a.pdf", "mallory", 0), s3, burst=burst)
+    assert result.counted is True
+    assert result.incident is None
+    assert burst.pending("mallory") == 1
+
+
+def test_clean_write_is_not_counted(s3):
+    burst = detector()
+    result = handle(clean_event(s3, "notes.txt", "mallory"), s3, burst=burst)
+    assert result.counted is False
+    assert burst.principals == ()
+
+
+def test_skipped_and_ignored_events_are_not_counted(s3):
+    burst = detector(threshold=1)
+    assert handle(make_event("missing.pdf", None, 10), s3, burst=burst).counted is False
+    deleted = json.loads((DATA / "object_deleted.json").read_text())
+    assert handle(deleted, s3, burst=burst).counted is False
+    assert burst.principals == ()
+
+
+def test_without_burst_rule_nothing_is_counted(s3):
+    result = handle(suspicious_event(s3, "a.pdf", "mallory", 0), s3)
+    assert result.suspicious is True
+    assert result.counted is False
+    assert result.incident is None
+
+
+def test_burst_raises_incident_with_principal_and_keys(s3):
+    burst = detector(threshold=3)
+    results = [
+        handle(suspicious_event(s3, key, "mallory", i), s3, burst=burst)
+        for i, key in enumerate(["finance/a.pdf", "finance/b.docx", "finance/c.xlsx"])
+    ]
+    assert [r.incident is None for r in results] == [True, True, False]
+    incident = results[-1].incident
+    assert incident.principal == "mallory"
+    assert incident.buckets == (BUCKET,)
+    assert incident.keys == ("finance/a.pdf", "finance/b.docx", "finance/c.xlsx")
+    assert incident.started_at == datetime(2026, 12, 15, 10, 0, 0, tzinfo=UTC)
+    assert incident.last_write_at == datetime(2026, 12, 15, 10, 0, 2, tzinfo=UTC)
+    assert incident.trigger_event_id == "event-finance/c.xlsx"
+    assert incident.account == "000000000000"
+    assert incident.region == "us-east-1"
+
+
+def test_principals_are_counted_apart(s3):
+    burst = detector(threshold=2)
+    assert handle(suspicious_event(s3, "a.pdf", "alice", 0), s3, burst=burst).incident is None
+    assert handle(suspicious_event(s3, "b.pdf", "bob", 1), s3, burst=burst).incident is None
+    incident = handle(suspicious_event(s3, "c.pdf", "alice", 2), s3, burst=burst).incident
+    assert incident.principal == "alice"
+    assert incident.keys == ("a.pdf", "c.pdf")
+
+
+def test_rewriting_one_key_does_not_raise_an_incident(s3):
+    burst = detector(threshold=2)
+    for i in range(5):
+        result = handle(suspicious_event(s3, "same.pdf", "sync", i, seed=i), s3, burst=burst)
+        assert result.incident is None
+
+
+def test_counted_key_is_the_decoded_key(s3):
+    burst = detector(threshold=1)
+    body = random_bytes(4096)
+    version = put(s3, "finance/q3 report.pdf", body)
+    event = make_event("x", version, len(body), raw_key="finance/q3%20report.pdf")
+    incident = handle(event, s3, burst=burst).incident
+    assert incident.keys == ("finance/q3 report.pdf",)
+
+
+def test_result_dict_carries_the_incident(s3):
+    burst = detector(threshold=1)
+    payload = handle(suspicious_event(s3, "a.pdf", "mallory", 0), s3, burst=burst).to_dict()
+    assert json.loads(json.dumps(payload)) == payload
+    assert payload["counted"] is True
+    assert payload["incident"]["principal"] == "mallory"
+    assert payload["incident"]["objects"] == [{"bucket": BUCKET, "key": "a.pdf"}]
+
+
+def test_result_dict_without_incident(s3):
+    payload = handle(clean_event(s3, "notes.txt", "alice"), s3, burst=detector()).to_dict()
+    assert payload["incident"] is None
+    assert payload["counted"] is False
+
+
+@pytest.fixture
+def burst_table(s3):
+    client = boto3.client("dynamodb", region_name="us-east-1")
+    client.create_table(
+        TableName=BURST_TABLE,
+        KeySchema=[{"AttributeName": "principal", "KeyType": "HASH"}],
+        AttributeDefinitions=[{"AttributeName": "principal", "AttributeType": "S"}],
+        BillingMode="PAY_PER_REQUEST",
+    )
+    return client
+
+
+def test_incident_from_the_dynamodb_store(s3, burst_table):
+    config = BurstConfig(threshold=3, window=timedelta(seconds=60))
+    keys = ["a.pdf", "b.pdf", "c.pdf"]
+    incidents = []
+    for i, key in enumerate(keys):
+        # A new store for each call, as if every event ran in a different environment.
+        store = DynamoBurstStore(BURST_TABLE, client=burst_table, config=config)
+        incidents.append(handle(suspicious_event(s3, key, "mallory", i), s3, burst=store).incident)
+    assert incidents[:2] == [None, None]
+    assert incidents[2].keys == tuple(keys)
+    item = burst_table.get_item(TableName=BURST_TABLE, Key={"principal": {"S": "mallory"}})
+    assert item["Item"]["writes"]["M"] == {}
+
+
+def test_lambda_handler_raises_incident_with_burst_table(s3, burst_table, monkeypatch, caplog):
+    monkeypatch.setattr(handler, "_s3_client", s3)
+    monkeypatch.setattr(handler, "_burst_store", None)
+    monkeypatch.setenv("BURST_TABLE", BURST_TABLE)
+    monkeypatch.setenv("BURST_THRESHOLD", "2")
+    with caplog.at_level("INFO", logger="ransom_rewind.handler"):
+        first = handler.lambda_handler(suspicious_event(s3, "a.pdf", "mallory", 0))
+        second = handler.lambda_handler(suspicious_event(s3, "b.pdf", "mallory", 1))
+    assert first["incident"] is None
+    assert second["incident"]["object_count"] == 2
+    errors = [r for r in caplog.records if r.levelname == "ERROR"]
+    assert len(errors) == 1
+    logged = json.loads(errors[0].getMessage())["incident"]
+    assert logged["incident_id"] == second["incident"]["incident_id"]
+
+
+def test_lambda_handler_warns_when_burst_table_is_missing(s3, monkeypatch, caplog):
+    monkeypatch.setattr(handler, "_s3_client", s3)
+    monkeypatch.setattr(handler, "_burst_store", None)
+    monkeypatch.delenv("BURST_TABLE", raising=False)
+    with caplog.at_level("INFO", logger="ransom_rewind.handler"):
+        payload = handler.lambda_handler(suspicious_event(s3, "a.pdf", "mallory", 0))
+    assert payload["counted"] is False
+    assert any("BURST_TABLE is not set" in r.getMessage() for r in caplog.records)
+
+
+def test_burst_config_from_env_defaults(monkeypatch):
+    monkeypatch.delenv("BURST_THRESHOLD", raising=False)
+    monkeypatch.delenv("BURST_WINDOW_SECONDS", raising=False)
+    assert handler.burst_config_from_env() == BurstConfig()
+
+
+def test_burst_config_from_env_values(monkeypatch):
+    monkeypatch.setenv("BURST_THRESHOLD", "25")
+    monkeypatch.setenv("BURST_WINDOW_SECONDS", "90.5")
+    config = handler.burst_config_from_env()
+    assert config.threshold == 25
+    assert config.window == timedelta(seconds=90.5)
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("BURST_THRESHOLD", "ten"),
+        ("BURST_THRESHOLD", "0"),
+        ("BURST_THRESHOLD", "2.5"),
+        ("BURST_THRESHOLD", "inf"),
+        ("BURST_WINDOW_SECONDS", "-1"),
+        ("BURST_WINDOW_SECONDS", "nan"),
+    ],
+)
+def test_burst_config_from_env_rejects_bad_values(monkeypatch, name, value):
+    monkeypatch.delenv("BURST_THRESHOLD", raising=False)
+    monkeypatch.delenv("BURST_WINDOW_SECONDS", raising=False)
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError, match=name):
+        handler.burst_config_from_env()
