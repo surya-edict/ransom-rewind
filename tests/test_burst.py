@@ -194,8 +194,20 @@ def test_late_event_does_not_move_the_clock_back():
     ],
 )
 def test_bad_config_is_rejected(kwargs):
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="must be"):
         BurstConfig(**kwargs)
+
+
+def test_naive_time_is_rejected():
+    # The DynamoDB store refuses naive times, so the in-memory rule does too.
+    d = detector()
+    with pytest.raises(ValueError, match="no time zone"):
+        d.record("alice", "a", datetime(2026, 12, 12, 10, 0))
+    with pytest.raises(ValueError, match="no time zone"):
+        d.pending("alice", datetime(2026, 12, 12, 10, 0))
+    with pytest.raises(ValueError, match="no time zone"):
+        d.expire(datetime(2026, 12, 12, 10, 0))
+    assert d.principals == ()
 
 
 def test_defaults():

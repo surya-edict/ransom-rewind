@@ -196,6 +196,8 @@ def test_times_in_other_zones_are_stored_in_utc(ddb):
 def test_naive_time_is_rejected(ddb):
     with pytest.raises(ValueError, match="no time zone"):
         store(ddb).record("alice", "a", datetime(2026, 12, 14, 10, 0))
+    with pytest.raises(ValueError, match="no time zone"):
+        store(ddb).pending("nobody", datetime(2026, 12, 14, 10, 0))
 
 
 def test_expired_item_still_in_the_table_is_harmless(ddb):

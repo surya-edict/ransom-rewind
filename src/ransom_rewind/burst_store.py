@@ -41,7 +41,7 @@ from typing import Any
 import boto3
 from botocore.exceptions import ClientError
 
-from ransom_rewind.burst import Burst, BurstConfig, PrincipalWindow
+from ransom_rewind.burst import Burst, BurstConfig, PrincipalWindow, require_aware
 
 DEFAULT_TTL_MARGIN = timedelta(hours=1)
 DEFAULT_MAX_ATTEMPTS = 5
@@ -57,11 +57,6 @@ def _to_text(value: datetime) -> str:
 
 def _from_text(value: str) -> datetime:
     return datetime.fromisoformat(value)
-
-
-def _require_aware(value: datetime) -> None:
-    if value.tzinfo is None or value.utcoffset() is None:
-        raise ValueError(f"time {value.isoformat()} has no time zone")
 
 
 class DynamoBurstStore:
@@ -98,7 +93,7 @@ class DynamoBurstStore:
 
         Raises ``BurstStateConflict`` if the item changed under every attempt.
         """
-        _require_aware(at)
+        require_aware(at)
         for _ in range(self.max_attempts):
             state, version = self._load(principal)
             before = (dict(state.writes), state.clock)
@@ -114,11 +109,12 @@ class DynamoBurstStore:
 
     def pending(self, principal: str, now: datetime | None = None) -> int:
         """How many distinct keys currently count towards a burst for ``principal``."""
+        if now is not None:
+            require_aware(now)
         state, version = self._load(principal)
         if version is None:
             return 0
         if now is not None:
-            _require_aware(now)
             state.expire(max(now, state.clock or now), self.config.window)
         return len(state.writes)
 

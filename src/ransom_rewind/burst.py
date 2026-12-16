@@ -17,6 +17,8 @@ Rules:
   newest timestamp seen for it, so a late event never moves time backwards.
 * When the rule fires, the principal's counted writes are cleared. Another
   burst needs another ``threshold`` writes.
+* Times must carry a time zone. Comparing a naive time with an aware one
+  fails, and S3 event times always have one.
 
 Everything here is plain Python and keeps its state in memory.
 ``burst_store.DynamoBurstStore`` applies the same rules with the state kept in
@@ -28,6 +30,12 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+
+
+def require_aware(value: datetime) -> None:
+    """Raise ``ValueError`` if ``value`` has no time zone."""
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError(f"time {value.isoformat()} has no time zone")
 
 
 @dataclass(frozen=True)
@@ -81,6 +89,7 @@ class PrincipalWindow:
 
     def record(self, principal: str, key: str, at: datetime, config: BurstConfig) -> Burst | None:
         """Count one suspicious write. Returns a ``Burst`` when the rule fires."""
+        require_aware(at)
         now = at if self.clock is None else max(self.clock, at)
         self.clock = now
 
@@ -125,12 +134,13 @@ class BurstDetector:
 
     def record(self, principal: str, key: str, at: datetime) -> Burst | None:
         """Count one suspicious write. Returns a ``Burst`` when the rule fires."""
+        require_aware(at)
         state = self._windows.setdefault(principal, PrincipalWindow())
         return state.record(principal, key, at, self.config)
 
     def record_many(self, writes: Iterable[tuple[str, str, datetime]]) -> list[Burst]:
         """Record ``(principal, key, at)`` tuples in order and return every burst."""
-        bursts = []
+        bursts: list[Burst] = []
         for principal, key, at in writes:
             burst = self.record(principal, key, at)
             if burst is not None:
@@ -139,6 +149,8 @@ class BurstDetector:
 
     def pending(self, principal: str, now: datetime | None = None) -> int:
         """How many distinct keys currently count towards a burst for ``principal``."""
+        if now is not None:
+            require_aware(now)
         state = self._windows.get(principal)
         if state is None:
             return 0
@@ -148,6 +160,7 @@ class BurstDetector:
 
     def expire(self, now: datetime) -> None:
         """Drop writes older than the window and forget principals with nothing left."""
+        require_aware(now)
         for principal in list(self._windows):
             state = self._windows[principal]
             state.expire(max(now, state.clock or now), self.config.window)
