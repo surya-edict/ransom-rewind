@@ -36,7 +36,7 @@ from __future__ import annotations
 
 import math
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Protocol
 
 import boto3
 from botocore.exceptions import ClientError
@@ -45,6 +45,14 @@ from ransom_rewind.burst import Burst, BurstConfig, PrincipalWindow, require_awa
 
 DEFAULT_TTL_MARGIN = timedelta(hours=1)
 DEFAULT_MAX_ATTEMPTS = 5
+
+
+class DynamoDBClient(Protocol):
+    """The two calls the store makes on a boto3 DynamoDB client."""
+
+    def get_item(self, **kwargs: Any) -> dict[str, Any]: ...
+
+    def put_item(self, **kwargs: Any) -> dict[str, Any]: ...
 
 
 class BurstStateConflict(Exception):
@@ -73,7 +81,7 @@ class DynamoBurstStore:
     def __init__(
         self,
         table_name: str,
-        client: Any = None,
+        client: DynamoDBClient | None = None,
         config: BurstConfig | None = None,
         ttl_margin: timedelta = DEFAULT_TTL_MARGIN,
         max_attempts: int = DEFAULT_MAX_ATTEMPTS,
@@ -83,7 +91,7 @@ class DynamoBurstStore:
         if max_attempts < 1:
             raise ValueError("max_attempts must be at least 1")
         self.table_name = table_name
-        self.client = client if client is not None else boto3.client("dynamodb")
+        self.client: DynamoDBClient = client if client is not None else boto3.client("dynamodb")
         self.config = config or BurstConfig()
         self.ttl_margin = ttl_margin
         self.max_attempts = max_attempts

@@ -98,7 +98,7 @@ def _parse_time(value: str) -> datetime:
     return parsed
 
 
-def _parse_size(value: Any) -> int:
+def _parse_size(value: object) -> int:
     # bool is a subclass of int, so rule it out explicitly.
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise EventError(f"bad object size {value!r}")

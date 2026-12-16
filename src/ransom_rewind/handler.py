@@ -56,6 +56,12 @@ logger.setLevel(logging.INFO)
 _MISSING_CODES = frozenset({"NoSuchKey", "NoSuchVersion", "404"})
 
 
+class S3Client(Protocol):
+    """The one call the handler makes on a boto3 S3 client."""
+
+    def get_object(self, **kwargs: Any) -> dict[str, Any]: ...
+
+
 class BurstRecorder(Protocol):
     """Anything that applies the burst rule: ``BurstDetector`` or ``DynamoBurstStore``."""
 
@@ -101,7 +107,7 @@ class ObjectMissing(Exception):
     """The object, or the version named in the event, no longer exists."""
 
 
-def read_head(s3: Any, bucket: str, key: str, version_id: str | None, length: int) -> bytes:
+def read_head(s3: S3Client, bucket: str, key: str, version_id: str | None, length: int) -> bytes:
     """Return up to ``length`` bytes from the start of the object with a ranged GET."""
     if length < 1:
         raise ValueError("length must be at least 1")
@@ -121,7 +127,8 @@ def read_head(s3: Any, bucket: str, key: str, version_id: str | None, length: in
     body = response["Body"]
     try:
         # Read no more than asked for, even if a server ignores the Range header.
-        return body.read(length)
+        data: bytes = body.read(length)
+        return data
     finally:
         body.close()
 
@@ -132,7 +139,7 @@ def _candidate_keys(event: ObjectCreated) -> tuple[str, ...]:
     return (event.key,)
 
 
-def _fetch(s3: Any, event: ObjectCreated, length: int) -> tuple[str, bytes]:
+def _fetch(s3: S3Client, event: ObjectCreated, length: int) -> tuple[str, bytes]:
     """Read the object, trying the decoded key first. Returns the key used and the bytes."""
     *first, last = _candidate_keys(event)
     for key in first:
@@ -177,7 +184,7 @@ def _count(created: ObjectCreated, key: str, burst: BurstRecorder) -> Incident |
 
 def handle(
     event: Mapping[str, Any],
-    s3: Any,
+    s3: S3Client,
     config: DetectorConfig | None = None,
     burst: BurstRecorder | None = None,
 ) -> ScoredObject:
@@ -214,11 +221,11 @@ def handle(
     return replace(result, counted=True, incident=_count(created, key, burst))
 
 
-_s3_client: Any = None
+_s3_client: S3Client | None = None
 _burst_store: BurstRecorder | None = None
 
 
-def _client() -> Any:
+def _client() -> S3Client:
     # Created once per execution environment and reused across warm invocations.
     global _s3_client
     if _s3_client is None:
@@ -260,7 +267,7 @@ def _burst() -> BurstRecorder | None:
     return _burst_store
 
 
-def lambda_handler(event: Mapping[str, Any], context: Any = None) -> dict[str, Any]:
+def lambda_handler(event: Mapping[str, Any], context: object = None) -> dict[str, Any]:
     """Score the object and, if ``BURST_TABLE`` is set, apply the burst rule.
 
     Environment variables:
