@@ -76,15 +76,16 @@ with `%PDF-`, it adds 0.6. An empty file is never a mismatch.
 Two adjustments:
 
 - Compressed formats (PDF, zip, PNG, JPEG, GIF, gzip) already have high entropy
-  when they are intact. If such a file has a valid header, its entropy is not
-  counted.
+  when they are intact. If such a file has a valid header and the extension
+  does not contradict it, its entropy is not counted.
 - If the extension is not one the detector knows and the content is not
   recognised as any known type, it adds 0.2 on top of the entropy part. This
   covers files that ransomware renames, such as `report.pdf.locked`.
 
 The total is capped at 1.0. An object with a score of 0.6 or more is marked
 suspicious. All of these numbers are defaults in `DetectorConfig` and can be
-changed.
+changed. [docs/detection.md](docs/detection.md) describes the scoring and the
+burst rule in more detail, with more examples and the cases detection misses.
 
 ### Worked example
 
@@ -253,6 +254,7 @@ suspicious result logs a warning that writes are not being counted.
 | Lambda handler: ranged read and scoring of each new object, with tests | Done |
 | Burst state in DynamoDB with conditional writes and TTL, with tests | Done |
 | Incidents raised by the handler when the burst rule fires, with tests | Done |
+| Detection write-up and strict type checks with mypy | Done |
 | Containment (bucket policy Deny) | Planned |
 | Rollback with S3 versioning | Planned |
 | Step Functions orchestration and Terraform | Planned |
@@ -277,6 +279,9 @@ python -m pip install -e ".[dev]"
 make test
 make lint
 ```
+
+`make lint` runs `ruff check`, `ruff format --check` and `mypy` in strict mode
+on the package.
 
 ## Running against the local emulator
 

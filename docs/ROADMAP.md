@@ -4,7 +4,7 @@ One small step per day, about three weeks in total. Each step should leave the
 repository with passing tests and a passing lint check. Tick the box when the
 step is merged to `main`.
 
-Status: Day 7 done.
+Status: Day 8 done.
 
 ## Where things run
 
@@ -49,7 +49,7 @@ Things to keep in mind because of the emulator:
   writes, TTL on old events). Tests use moto.
 - [x] **Day 7.** Wire the handler to the burst rule. A burst returns an
   "incident" payload with the principal and the affected keys.
-- [ ] **Day 8.** Catch up and clean up. Fix gaps found in days 3 to 7, tighten
+- [x] **Day 8.** Catch up and clean up. Fix gaps found in days 3 to 7, tighten
   type hints, and add a short `docs/detection.md` describing the scoring.
 
 ## Week 2: containment, rollback, orchestration
