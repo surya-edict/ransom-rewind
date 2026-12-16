@@ -1,5 +1,7 @@
 import base64
+import gzip
 import io
+import math
 import random
 import zipfile
 
@@ -205,6 +207,35 @@ def test_mismatch_alone_reaches_the_threshold():
     assert result.suspicious
 
 
+def test_compressed_file_with_an_unknown_extension_is_not_counted():
+    # A .tgz is gzip under a name the detector does not know. The valid header
+    # explains the high entropy, as it does for a .gz.
+    data = gzip.compress(random_bytes(30_000, seed=8))
+    result = score_object("backup.tgz", data)
+    assert result.signature is SignatureResult.UNKNOWN_EXTENSION
+    assert result.detected_kind == "gzip"
+    assert result.entropy > 7.8
+    assert result.score == 0.0
+    assert result.reasons == ()
+
+
+def test_compressed_content_under_the_wrong_extension_still_counts_entropy():
+    data = gzip.compress(random_bytes(30_000, seed=9))
+    result = score_object("notes.txt", data)
+    assert result.signature is SignatureResult.MISMATCH
+    assert result.score == 1.0
+
+
+def test_entropy_between_the_limits_adds_part_of_the_weight():
+    # 140 byte values, each equally common: entropy is log2(140), about 7.13.
+    data = bytes(range(140)) * 100
+    result = score_object("data.bin", data)
+    entropy_part = 0.4 * (math.log2(140) - 6.5) / (7.8 - 6.5)
+    assert result.entropy == pytest.approx(math.log2(140))
+    assert result.score == pytest.approx(entropy_part + 0.2, abs=1e-4)
+    assert not result.suspicious
+
+
 def test_high_entropy_text_without_a_mismatch_is_not_enough_on_its_own():
     # Base64 is valid text with entropy near 6, below the entropy ramp.
     data = base64.b64encode(random_bytes(30_000, seed=5)) + b"\n"
@@ -227,6 +258,26 @@ def test_threshold_can_be_raised():
     result = score_object("invoice.pdf", b"this is not a pdf\n" * 100, strict)
     assert not result.suspicious
     assert result.score == pytest.approx(0.6)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"sample_size": 0},
+        {"entropy_low": 7.8, "entropy_high": 7.8},
+        {"entropy_low": 7.9, "entropy_high": 7.8},
+        {"entropy_low": -0.1},
+        {"entropy_high": 8.5},
+        {"entropy_weight": -0.1},
+        {"mismatch_weight": -0.1},
+        {"unrecognised_weight": -0.1},
+        {"threshold": 0.0},
+        {"threshold": 1.1},
+    ],
+)
+def test_bad_config_is_rejected(kwargs):
+    with pytest.raises(ValueError, match="must"):
+        DetectorConfig(**kwargs)
 
 
 def test_score_never_exceeds_one():

@@ -13,7 +13,8 @@ expected, so it is not counted. The entropy signal only matters for plain text
 and for content we cannot identify.
 
 The score is a number from 0.0 to 1.0. One suspicious object is only a hint.
-The burst rule (see the roadmap) decides when a run of them is an attack.
+The burst rule in ``burst.py`` decides when a run of them is an attack.
+``docs/detection.md`` describes the scoring with worked examples.
 """
 
 from __future__ import annotations
@@ -84,9 +85,22 @@ class DetectorConfig:
     # An object with a score at or above this is marked suspicious.
     threshold: float = 0.6
 
+    def __post_init__(self) -> None:
+        if self.sample_size < 1:
+            raise ValueError("sample_size must be at least 1")
+        if not 0.0 <= self.entropy_low < self.entropy_high <= 8.0:
+            raise ValueError("entropy_low and entropy_high must satisfy 0 <= low < high <= 8")
+        for name in ("entropy_weight", "mismatch_weight", "unrecognised_weight"):
+            if getattr(self, name) < 0:
+                raise ValueError(f"{name} must not be negative")
+        if not 0.0 < self.threshold <= 1.0:
+            raise ValueError("threshold must be above 0 and at most 1")
+
 
 @dataclass(frozen=True)
 class Score:
+    """The result for one object. ``reasons`` lists every part that added to ``score``."""
+
     key: str
     entropy: float
     detected_kind: str | None
@@ -177,8 +191,11 @@ def score_object(key: str, data: bytes, config: DetectorConfig | None = None) ->
         found = detected or "unrecognised data"
         reasons.append(f"content is {found}, but the extension says {expected_kind(key)}")
 
-    # High entropy is normal for a compressed file that has a valid header.
-    entropy_is_expected = signature is SignatureResult.MATCH and detected in _COMPRESSED_KINDS
+    # High entropy is normal for a compressed file that has a valid header. That
+    # holds for extensions the detector does not know too, such as .tgz or .odt.
+    entropy_is_expected = (
+        signature is not SignatureResult.MISMATCH and detected in _COMPRESSED_KINDS
+    )
     if not entropy_is_expected:
         entropy_part = cfg.entropy_weight * _ramp(entropy, cfg.entropy_low, cfg.entropy_high)
         if entropy_part > 0:
