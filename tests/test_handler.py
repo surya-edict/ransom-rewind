@@ -10,7 +10,7 @@ from moto import mock_aws
 
 from ransom_rewind import handler
 from ransom_rewind.burst import BurstConfig, BurstDetector
-from ransom_rewind.burst_store import DynamoBurstStore
+from ransom_rewind.burst_store import BurstStateConflict, DynamoBurstStore
 from ransom_rewind.detector import DetectorConfig
 from ransom_rewind.events import EventError
 from ransom_rewind.handler import ObjectMissing, Status, handle, read_head
@@ -348,6 +348,15 @@ def test_without_burst_rule_nothing_is_counted(s3):
     assert result.suspicious is True
     assert result.counted is False
     assert result.incident is None
+
+
+def test_burst_state_conflict_is_raised_so_lambda_retries(s3):
+    class Busy:
+        def record(self, principal, key, at):
+            raise BurstStateConflict("busy")
+
+    with pytest.raises(BurstStateConflict):
+        handle(suspicious_event(s3, "a.pdf", "mallory", 0), s3, burst=Busy())
 
 
 def test_burst_raises_incident_with_principal_and_keys(s3):
