@@ -4,7 +4,7 @@ One small step per day, about three weeks in total. Each step should leave the
 repository with passing tests and a passing lint check. Tick the box when the
 step is merged to `main`.
 
-Status: Day 8 done.
+Status: Day 9 done.
 
 ## Where things run
 
@@ -54,7 +54,7 @@ Things to keep in mind because of the emulator:
 
 ## Week 2: containment, rollback, orchestration
 
-- [ ] **Day 9.** Rollback module, part 1 (`rollback.py`). Find the last clean
+- [x] **Day 9.** Rollback module, part 1 (`rollback.py`). Find the last clean
   version of a key from the version history. A clean version is the newest one
   that was written before the incident started and scores below the threshold.
   Pick versions with `IsLatest` and version order, never by sorting on time.

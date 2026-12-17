@@ -10,8 +10,9 @@ records how long it took.
 The project is under development. So far the detection side is written: the
 scoring of single objects, the parsing of S3 events, and the Lambda handler
 that scores each new object and raises an incident when the burst rule, with
-its state in DynamoDB, fires. The [status](#status) table below shows what
-exists.
+its state in DynamoDB, fires. The first part of rollback, which finds the last
+clean version of each affected key, is written too. The [status](#status)
+table below shows what exists.
 The demo runs on [LocalStack](https://www.localstack.cloud/), a local AWS
 emulator, so no AWS account is needed. The Terraform will be plain AWS
 configuration, so the same files will also deploy to a real AWS account.
@@ -30,10 +31,11 @@ back, and check on a schedule that recovery works.
 
 ## How it works
 
-This is the design the project is working towards. Only detection exists so
-far: the handler scores each new object, counts suspicious writes in DynamoDB
-and returns an incident when the burst rule fires. Containment, rollback and
-verification are not written yet (see [Status](#status)).
+This is the design the project is working towards. Detection exists: the
+handler scores each new object, counts suspicious writes in DynamoDB and
+returns an incident when the burst rule fires. Rollback can find the version
+to restore but does not write it back yet. Containment and verification are
+not written yet (see [Status](#status)).
 
 1. **Detection.** The bucket sends an event to EventBridge every time an object
    is created. A rule passes the event to a Lambda function, which reads the
@@ -243,6 +245,45 @@ a bad value makes the invocation fail with a clear error instead of being
 ignored. Without `BURST_TABLE` the handler only scores objects, and every
 suspicious result logs a warning that writes are not being counted.
 
+## Rollback
+
+Rollback starts by finding, for each affected key, the version to go back to.
+[`src/ransom_rewind/rollback.py`](src/ransom_rewind/rollback.py) does this in
+`find_clean_version`. A clean version is the newest version written before the
+incident's `started_at` that the detector scores below its threshold.
+
+1. `list_versions` lists the history of the key with `ListObjectVersions`,
+   following every page, and keeps the versions and delete markers in the
+   order S3 returns them, newest first. Longer keys that share the prefix,
+   such as `report.pdf.bak`, are dropped.
+2. The history is checked with `IsLatest`: exactly one entry must be current,
+   and a current version must be the first one listed. A listing that fails
+   this raises `VersionHistoryError` rather than guessing.
+3. The versions are walked in listing order. A version with a `LastModified`
+   at or after `started_at` is part of the incident and is skipped. Older
+   versions are read with the same ranged GET as the handler and scored with
+   the same detector; the first one that is not suspicious is the answer.
+
+Details:
+
+- Versions are never sorted by time. Listings give `LastModified` to the
+  second, so writes in the same second tie, and only the listing order tells
+  them apart.
+- A version written in the same second as the start of the incident counts as
+  part of it.
+- Versions from before the start are scored as well, because an attack can
+  begin with writes that did not fire the burst rule.
+- Delete markers are never chosen. The result reports them, and whether the
+  key currently ends in one, for the restore step to handle.
+- The result has one of four statuses: `found`, `no_clean_version` (there are
+  older versions but all score as suspicious), `none_before_incident` (every
+  version is from the incident) and `no_versions` (the key has no versions
+  with content). It also lists every version it looked at, with its score.
+
+Writing the clean version back as the newest version comes next. On LocalStack
+that will be a `get-object` of the old version followed by a `put-object`,
+because the emulator rejects a same-key `copy-object` from an old version.
+
 ## Status
 
 | Part | Status |
@@ -256,7 +297,8 @@ suspicious result logs a warning that writes are not being counted.
 | Incidents raised by the handler when the burst rule fires, with tests | Done |
 | Detection write-up and strict type checks with mypy | Done |
 | Containment (bucket policy Deny) | Planned |
-| Rollback with S3 versioning | Planned |
+| Rollback: finding the last clean version of a key, with tests | Done |
+| Rollback: restoring keys from their clean version | Planned |
 | Step Functions orchestration and Terraform | Planned |
 | Ransomware simulator for test buckets | Planned |
 | Nightly restore check with RTO and RPO | Planned |
