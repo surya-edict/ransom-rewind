@@ -280,9 +280,28 @@ Details:
   version is from the incident) and `no_versions` (the key has no versions
   with content). It also lists every version it looked at, with its score.
 
-Writing the clean version back as the newest version comes next. On LocalStack
-that will be a `get-object` of the old version followed by a `put-object`,
-because the emulator rejects a same-key `copy-object` from an old version.
+`restore_key` writes that clean version back as the newest version:
+
+- It reads the clean version in full with `GetObject` and writes it back with
+  `PutObject`, preserving `ContentType`, HTTP headers (`CacheControl`,
+  `ContentDisposition`, `ContentEncoding`, `ContentLanguage`) and user
+  `Metadata`. It never uses `CopyObject`, because LocalStack rejects a
+  same-key `CopyObject` from an old version. Existing versions and delete
+  markers are left in place.
+- If the key currently ends in a delete marker written at or after
+  `started_at`, writing the clean version back makes the key live again and
+  sets `replaced_delete_marker`. If the latest delete marker was written
+  before `started_at`, the key was already deleted before the incident and is
+  left deleted (`already_deleted`).
+- Keys with no clean version (`no_clean_version`, `none_before_incident`, or
+  `no_versions`) are left untouched and reported as `no_clean_version`.
+- If the current version is already the clean version, or matches its size and
+  single-part MD5 ETag from an earlier restore, nothing is written
+  (`already_clean`). If the chosen version disappears before the full read,
+  the result is `source_missing`.
+
+Restoring many keys in one pass with a progress report and safe retries comes
+next.
 
 ## Status
 
@@ -297,8 +316,8 @@ because the emulator rejects a same-key `copy-object` from an old version.
 | Incidents raised by the handler when the burst rule fires, with tests | Done |
 | Detection write-up and strict type checks with mypy | Done |
 | Containment (bucket policy Deny) | Planned |
-| Rollback: finding the last clean version of a key, with tests | Done |
-| Rollback: restoring keys from their clean version | Planned |
+| Rollback: finding and restoring a key from its clean version, with tests | Done |
+| Rollback: batch restore across many keys with progress and retries | Planned |
 | Step Functions orchestration and Terraform | Planned |
 | Ransomware simulator for test buckets | Planned |
 | Nightly restore check with RTO and RPO | Planned |

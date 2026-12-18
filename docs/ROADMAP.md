@@ -4,7 +4,7 @@ One small step per day, about three weeks in total. Each step should leave the
 repository with passing tests and a passing lint check. Tick the box when the
 step is merged to `main`.
 
-Status: Day 9 done.
+Status: Day 10 done.
 
 ## Where things run
 
@@ -58,7 +58,7 @@ Things to keep in mind because of the emulator:
   version of a key from the version history. A clean version is the newest one
   that was written before the incident started and scores below the threshold.
   Pick versions with `IsLatest` and version order, never by sorting on time.
-- [ ] **Day 10.** Rollback, part 2. Restore a key by reading the clean version
+- [x] **Day 10.** Rollback, part 2. Restore a key by reading the clean version
   and writing it back as the newest version. Handle delete markers and keys with
   no clean version.
 - [ ] **Day 11.** Rollback, part 3. Restore many keys with a progress report and
