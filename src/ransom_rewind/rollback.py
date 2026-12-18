@@ -1,8 +1,9 @@
-"""Find the version of a key to roll back to after an incident.
+"""Find the clean version of a key and roll it back after an incident.
 
 S3 versioning keeps every write, so the copy of a file from before the attack
-is usually still in the version history. This module finds it. Restoring it
-is a separate step.
+is usually still in the version history. ``find_clean_version`` picks the version
+to go back to, and ``restore_key`` reads that version and writes it back as the
+newest version.
 
 A clean version is the newest version that was written before the incident
 started and that the detector scores below its threshold. The search works
@@ -18,6 +19,21 @@ like this:
    read with a ranged GET and scored, and the first one that is not suspicious
    is the answer.
 
+Restoring a key works like this:
+
+1. If the key currently ends in a delete marker that was written before
+   ``started_at``, the file was already deleted before the incident. It is left
+   deleted rather than brought back.
+2. Otherwise ``find_clean_version`` runs on the listing. If there is no clean
+   version, nothing is written or deleted.
+3. If the key is already at the clean version (either untouched, or already
+   restored with the same content on an earlier run), nothing is written.
+4. Otherwise the clean version is read in full with ``GetObject`` and written
+   back as the newest version with ``PutObject``, keeping its content type,
+   HTTP headers and user metadata. Writing a new version on top of an incident
+   delete marker makes the key live again while leaving the marker in the
+   history as evidence.
+
 Choices worth knowing about:
 
 * Versions are never sorted by time. ``LastModified`` has a resolution of one
@@ -28,11 +44,15 @@ Choices worth knowing about:
   restoring an encrypted file, and the score is checked as well.
 * Versions before the start are scored too, because an attack can begin with
   writes too slow or too few to fire the burst rule.
+* Rollback uses ``GetObject`` followed by ``PutObject`` rather than
+  ``CopyObject``, because LocalStack rejects a same-key ``CopyObject`` from an
+  old version. Existing versions and delete markers are never removed.
 * Delete markers have no content, so they are never a clean version. They are
-  returned with the result, with a flag for a key whose current version is a
-  delete marker, so the restore step can decide what to do with them.
+  returned with the search result, with a flag for a key whose current version
+  is a delete marker.
 * A version that disappears between the listing and the read is recorded as
-  missing and the search moves on to the next older one.
+  missing during the search (which moves on to the next older one), or reported
+  as ``source_missing`` if it disappears before the full read.
 * A bucket without versioning has a single version with the id ``null``; it is
   handled like any other.
 """
@@ -45,17 +65,38 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Protocol
 
+from botocore.exceptions import ClientError
+
 from ransom_rewind.burst import require_aware
 from ransom_rewind.detector import DetectorConfig, score_object
 from ransom_rewind.handler import ObjectMissing, read_head
 
+# Error codes S3 uses when the key or the requested version does not exist.
+_MISSING_CODES = frozenset({"NoSuchKey", "NoSuchVersion", "404"})
+
+# Object headers copied from the clean version to the restored version.
+_PRESERVED_HEADERS = (
+    "CacheControl",
+    "ContentDisposition",
+    "ContentEncoding",
+    "ContentLanguage",
+    "ContentType",
+    "Metadata",
+)
+
 
 class S3VersionsClient(Protocol):
-    """The calls the rollback makes on a boto3 S3 client."""
+    """The read calls the rollback search makes on a boto3 S3 client."""
 
     def list_object_versions(self, **kwargs: Any) -> dict[str, Any]: ...
 
     def get_object(self, **kwargs: Any) -> dict[str, Any]: ...
+
+
+class S3RollbackClient(S3VersionsClient, Protocol):
+    """The calls ``restore_key`` makes on a boto3 S3 client."""
+
+    def put_object(self, **kwargs: Any) -> dict[str, Any]: ...
 
 
 class VersionHistoryError(Exception):
@@ -92,18 +133,30 @@ class VersionHistory:
     delete_markers: tuple[DeleteMarker, ...]
 
     @property
+    def latest_delete_marker(self) -> DeleteMarker | None:
+        for marker in self.delete_markers:
+            if marker.is_latest:
+                return marker
+        return None
+
+    @property
+    def latest_version(self) -> ObjectVersion | None:
+        for version in self.versions:
+            if version.is_latest:
+                return version
+        return None
+
+    @property
     def latest_is_delete_marker(self) -> bool:
-        return any(marker.is_latest for marker in self.delete_markers)
+        return self.latest_delete_marker is not None
 
     @property
     def latest_version_id(self) -> str | None:
         """The id of the current version or delete marker, or None for an unknown key."""
-        for marker in self.delete_markers:
-            if marker.is_latest:
-                return marker.version_id
-        for version in self.versions:
-            if version.is_latest:
-                return version.version_id
+        if self.latest_delete_marker is not None:
+            return self.latest_delete_marker.version_id
+        if self.latest_version is not None:
+            return self.latest_version.version_id
         return None
 
 
@@ -177,6 +230,49 @@ class CleanVersionResult:
                 }
                 for check in self.checks
             ],
+        }
+
+
+class RestoreStatus(StrEnum):
+    """What the restore step did for one key."""
+
+    RESTORED = "restored"
+    # The current version is already the clean version, or has the same content.
+    ALREADY_CLEAN = "already_clean"
+    # The key ended in a delete marker written before the incident started.
+    ALREADY_DELETED = "already_deleted"
+    # No version before the incident scored clean, or the key has no content versions.
+    NO_CLEAN_VERSION = "no_clean_version"
+    # The chosen clean version disappeared before it could be read in full.
+    SOURCE_MISSING = "source_missing"
+
+
+@dataclass(frozen=True)
+class RestoreResult:
+    """The outcome of restoring one key. ``to_dict`` gives a JSON-ready form."""
+
+    bucket: str
+    key: str
+    started_at: datetime
+    status: RestoreStatus
+    source_version_id: str | None
+    new_version_id: str | None
+    bytes_restored: int | None
+    replaced_delete_marker: bool
+    search: CleanVersionResult | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "bucket": self.bucket,
+            "key": self.key,
+            "started_at": _utc_text(self.started_at),
+            "status": str(self.status),
+            "source_version_id": self.source_version_id,
+            "new_version_id": self.new_version_id,
+            "bytes_restored": self.bytes_restored,
+            "replaced_delete_marker": self.replaced_delete_marker,
+            "search_status": str(self.search.status) if self.search else None,
+            "search": self.search.to_dict() if self.search else None,
         }
 
 
@@ -272,25 +368,12 @@ def _check_latest(history: VersionHistory) -> None:
         raise VersionHistoryError(f"the current version of {where} is not listed first")
 
 
-def find_clean_version(
+def _find_clean_in_history(
     s3: S3VersionsClient,
-    bucket: str,
-    key: str,
+    history: VersionHistory,
     started_at: datetime,
-    *,
-    config: DetectorConfig | None = None,
-    page_size: int | None = None,
+    cfg: DetectorConfig,
 ) -> CleanVersionResult:
-    """Find the newest version of ``key`` written before ``started_at`` that scores clean.
-
-    ``started_at`` is the start of the incident (``Incident.started_at``) and
-    must carry a time zone. The versions are scored with the same detector and
-    settings as new writes; pass ``config`` if the handler uses non-default ones.
-    """
-    require_aware(started_at)
-    cfg = config or DetectorConfig()
-    history = list_versions(s3, bucket, key, page_size=page_size)
-
     checks: list[VersionCheck] = []
     found: ObjectVersion | None = None
     for version in history.versions:
@@ -302,11 +385,13 @@ def find_clean_version(
         try:
             data = b""
             if version.size > 0:
-                data = read_head(s3, bucket, key, version.version_id, cfg.sample_size)
+                data = read_head(
+                    s3, history.bucket, history.key, version.version_id, cfg.sample_size
+                )
         except ObjectMissing:
             checks.append(VersionCheck(version.version_id, version.last_modified, Outcome.MISSING))
             continue
-        score = score_object(key, data, cfg)
+        score = score_object(history.key, data, cfg)
         outcome = Outcome.SUSPICIOUS if score.suspicious else Outcome.CLEAN
         checks.append(
             VersionCheck(
@@ -327,11 +412,169 @@ def find_clean_version(
         status = CleanVersionStatus.NO_CLEAN_VERSION
 
     return CleanVersionResult(
-        bucket=bucket,
-        key=key,
+        bucket=history.bucket,
+        key=history.key,
         started_at=started_at,
         status=status,
         version=found,
         checks=tuple(checks),
         history=history,
+    )
+
+
+def find_clean_version(
+    s3: S3VersionsClient,
+    bucket: str,
+    key: str,
+    started_at: datetime,
+    *,
+    config: DetectorConfig | None = None,
+    page_size: int | None = None,
+) -> CleanVersionResult:
+    """Find the newest version of ``key`` written before ``started_at`` that scores clean.
+
+    ``started_at`` is the start of the incident (``Incident.started_at``) and
+    must carry a time zone. The versions are scored with the same detector and
+    settings as new writes; pass ``config`` if the handler uses non-default ones.
+    """
+    require_aware(started_at)
+    cfg = config or DetectorConfig()
+    history = list_versions(s3, bucket, key, page_size=page_size)
+    return _find_clean_in_history(s3, history, started_at, cfg)
+
+
+def _same_single_part_content(latest: ObjectVersion, clean: ObjectVersion) -> bool:
+    """True when two versions have the same size and non-multipart MD5 ETag."""
+    if latest.size != clean.size:
+        return False
+    if not latest.etag or not clean.etag:
+        return False
+    # Multipart ETags carry a part count suffix (e.g. '"...-3"') and are not whole-object MD5s.
+    if "-" in latest.etag or "-" in clean.etag:
+        return False
+    return latest.etag == clean.etag
+
+
+def _read_version(
+    s3: S3VersionsClient, bucket: str, key: str, version_id: str
+) -> tuple[bytes, dict[str, Any]]:
+    """Read the full body and preserved headers of one version."""
+    params: dict[str, Any] = {"Bucket": bucket, "Key": key}
+    if version_id and version_id != "null":
+        params["VersionId"] = version_id
+    try:
+        response = s3.get_object(**params)
+    except ClientError as exc:
+        code = exc.response.get("Error", {}).get("Code", "")
+        if code in _MISSING_CODES:
+            raise ObjectMissing(f"s3://{bucket}/{key} (version {version_id}) not found") from exc
+        raise
+    body_stream = response["Body"]
+    try:
+        data = bytes(body_stream.read())
+    finally:
+        body_stream.close()
+
+    headers: dict[str, Any] = {}
+    for name in _PRESERVED_HEADERS:
+        value = response.get(name)
+        if not value:
+            continue
+        headers[name] = dict(value) if name == "Metadata" else value
+    return data, headers
+
+
+def restore_key(
+    s3: S3RollbackClient,
+    bucket: str,
+    key: str,
+    started_at: datetime,
+    *,
+    config: DetectorConfig | None = None,
+    page_size: int | None = None,
+) -> RestoreResult:
+    """Restore ``key`` to its last clean version before ``started_at``.
+
+    Reads the clean version in full with ``GetObject`` and writes it back as
+    the newest version with ``PutObject`` (never ``CopyObject``, which
+    LocalStack rejects for same-key copies from old versions). Existing
+    versions and delete markers are left in place.
+    """
+    require_aware(started_at)
+    cfg = config or DetectorConfig()
+    history = list_versions(s3, bucket, key, page_size=page_size)
+
+    # A key that was already deleted before the incident should stay deleted.
+    latest_marker = history.latest_delete_marker
+    if latest_marker is not None and latest_marker.last_modified < started_at:
+        return RestoreResult(
+            bucket=bucket,
+            key=key,
+            started_at=started_at,
+            status=RestoreStatus.ALREADY_DELETED,
+            source_version_id=None,
+            new_version_id=None,
+            bytes_restored=None,
+            replaced_delete_marker=False,
+            search=None,
+        )
+
+    search = _find_clean_in_history(s3, history, started_at, cfg)
+    if search.status is not CleanVersionStatus.FOUND or search.version is None:
+        return RestoreResult(
+            bucket=bucket,
+            key=key,
+            started_at=started_at,
+            status=RestoreStatus.NO_CLEAN_VERSION,
+            source_version_id=None,
+            new_version_id=None,
+            bytes_restored=None,
+            replaced_delete_marker=False,
+            search=search,
+        )
+
+    clean = search.version
+    latest = history.latest_version
+    if clean.is_latest or (latest is not None and _same_single_part_content(latest, clean)):
+        return RestoreResult(
+            bucket=bucket,
+            key=key,
+            started_at=started_at,
+            status=RestoreStatus.ALREADY_CLEAN,
+            source_version_id=clean.version_id,
+            new_version_id=None,
+            bytes_restored=None,
+            replaced_delete_marker=False,
+            search=search,
+        )
+
+    try:
+        body, headers = _read_version(s3, bucket, key, clean.version_id)
+    except ObjectMissing:
+        return RestoreResult(
+            bucket=bucket,
+            key=key,
+            started_at=started_at,
+            status=RestoreStatus.SOURCE_MISSING,
+            source_version_id=clean.version_id,
+            new_version_id=None,
+            bytes_restored=None,
+            replaced_delete_marker=False,
+            search=search,
+        )
+
+    put_response = s3.put_object(Bucket=bucket, Key=key, Body=body, **headers)
+    raw_new_id = put_response.get("VersionId")
+    new_version_id = str(raw_new_id) if raw_new_id is not None else None
+
+    return RestoreResult(
+        bucket=bucket,
+        key=key,
+        started_at=started_at,
+        status=RestoreStatus.RESTORED,
+        source_version_id=clean.version_id,
+        new_version_id=new_version_id,
+        bytes_restored=len(body),
+        replaced_delete_marker=history.latest_is_delete_marker,
+        search=search,
     )
