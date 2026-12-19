@@ -10,8 +10,9 @@ records how long it took.
 The project is under development. So far the detection side is written: the
 scoring of single objects, the parsing of S3 events, and the Lambda handler
 that scores each new object and raises an incident when the burst rule, with
-its state in DynamoDB, fires. The first part of rollback, which finds the last
-clean version of each affected key, is written too. The [status](#status)
+its state in DynamoDB, fires. Rollback is written too: it finds the last clean
+version of each affected key, restores the key, and restores many keys in one
+pass with a progress report and safe retries. The [status](#status)
 table below shows what exists.
 The demo runs on [LocalStack](https://www.localstack.cloud/), a local AWS
 emulator, so no AWS account is needed. The Terraform will be plain AWS
@@ -34,8 +35,8 @@ back, and check on a schedule that recovery works.
 This is the design the project is working towards. Detection exists: the
 handler scores each new object, counts suspicious writes in DynamoDB and
 returns an incident when the burst rule fires. Rollback can find the version
-to restore but does not write it back yet. Containment and verification are
-not written yet (see [Status](#status)).
+to restore and write it back, one key at a time or for many keys. Containment
+and verification are not written yet (see [Status](#status)).
 
 1. **Detection.** The bucket sends an event to EventBridge every time an object
    is created. A rule passes the event to a Lambda function, which reads the
@@ -300,8 +301,31 @@ Details:
   (`already_clean`). If the chosen version disappears before the full read,
   the result is `source_missing`.
 
-Restoring many keys in one pass with a progress report and safe retries comes
-next.
+`restore_keys` restores a whole list of keys, such as the affected keys of an
+incident, and returns a `BatchRestoreReport`:
+
+- The keys are restored one after another with `restore_key`, in the order
+  given. A key that appears more than once is restored only at its first
+  position, and the report counts the repeats in `duplicates_skipped`. An
+  empty list gives an empty report.
+- If a key fails with a transient S3 error, it is tried again. Transient
+  means throttling (`SlowDown` and similar codes), `RequestTimeout`, a server
+  fault (HTTP 5xx) or a lost connection. The waits grow with each retry and
+  are capped; `RetryPolicy` sets the number of attempts (4 by default) and the
+  delays, and `sleep` can be replaced in tests. Because `restore_key` is
+  idempotent, a retry never writes a second copy, even when the first write
+  reached S3 but its response was lost.
+- Permanent errors such as `AccessDenied` or `NoSuchBucket` are not retried.
+  A key that still fails is recorded as `failed`, with the error type, S3
+  error code and message, and whether the error was transient. The batch then
+  carries on with the next key, so one bad key never stops the rest.
+- After each key, an optional `on_progress` callback receives a
+  `RestoreProgress` with the number of keys finished, the total, the outcome
+  of that key, and the counts so far for every status.
+- The report gives `total`, `restored`, `already_clean`, `stayed_deleted`,
+  `no_clean_version`, `source_missing` and `failed`, the per-key outcomes, the
+  number of attempts and retries, and the duration. `failed_keys` lists the
+  keys that failed, so a later run can restore just those keys.
 
 ## Status
 
@@ -317,7 +341,7 @@ next.
 | Detection write-up and strict type checks with mypy | Done |
 | Containment (bucket policy Deny) | Planned |
 | Rollback: finding and restoring a key from its clean version, with tests | Done |
-| Rollback: batch restore across many keys with progress and retries | Planned |
+| Rollback: batch restore across many keys with progress and retries, with tests | Done |
 | Step Functions orchestration and Terraform | Planned |
 | Ransomware simulator for test buckets | Planned |
 | Nightly restore check with RTO and RPO | Planned |

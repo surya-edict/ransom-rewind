@@ -4,7 +4,7 @@ One small step per day, about three weeks in total. Each step should leave the
 repository with passing tests and a passing lint check. Tick the box when the
 step is merged to `main`.
 
-Status: Day 10 done.
+Status: Day 11 done.
 
 ## Where things run
 
@@ -61,7 +61,7 @@ Things to keep in mind because of the emulator:
 - [x] **Day 10.** Rollback, part 2. Restore a key by reading the clean version
   and writing it back as the newest version. Handle delete markers and keys with
   no clean version.
-- [ ] **Day 11.** Rollback, part 3. Restore many keys with a progress report and
+- [x] **Day 11.** Rollback, part 3. Restore many keys with a progress report and
   safe retries. Tests with moto and a hundred keys.
 - [ ] **Day 12.** Containment (`containment.py`). Add and remove a Deny
   statement for the writer in the bucket policy. Must be safe to run twice and
