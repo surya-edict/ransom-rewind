@@ -3,7 +3,8 @@
 S3 versioning keeps every write, so the copy of a file from before the attack
 is usually still in the version history. ``find_clean_version`` picks the version
 to go back to, and ``restore_key`` reads that version and writes it back as the
-newest version.
+newest version. ``restore_keys`` does the same for many keys, retrying transient
+S3 errors and reporting progress.
 
 A clean version is the newest version that was written before the incident
 started and that the detector scores below its threshold. The search works
@@ -55,17 +56,29 @@ Choices worth knowing about:
   as ``source_missing`` if it disappears before the full read.
 * A bucket without versioning has a single version with the id ``null``; it is
   handled like any other.
+* In a batch, a key is retried only after a transient error: throttling, a
+  timeout, a server fault (HTTP 5xx) or a lost connection. Other errors are
+  recorded as ``failed`` on that key, and the rest of the batch still runs.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import time
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
+from types import MappingProxyType
 from typing import Any, Protocol
 
-from botocore.exceptions import ClientError
+from botocore.exceptions import (
+    ClientError,
+    ConnectionClosedError,
+    IncompleteReadError,
+    ReadTimeoutError,
+    ResponseStreamingError,
+)
+from botocore.exceptions import ConnectionError as BotoConnectionError
 
 from ransom_rewind.burst import require_aware
 from ransom_rewind.detector import DetectorConfig, score_object
@@ -577,4 +590,316 @@ def restore_key(
         bytes_restored=len(body),
         replaced_delete_marker=history.latest_is_delete_marker,
         search=search,
+    )
+
+
+# --- restoring many keys ---
+
+# S3 error codes that mean "try again later": throttling, timeouts and server faults.
+TRANSIENT_ERROR_CODES = frozenset(
+    {
+        "SlowDown",
+        "Throttling",
+        "ThrottlingException",
+        "RequestThrottled",
+        "RequestThrottledException",
+        "TooManyRequestsException",
+        "RequestTimeout",
+        "RequestTimeoutException",
+        "InternalError",
+        "ServiceUnavailable",
+        "PriorRequestNotComplete",
+        "OperationAborted",
+        "500",
+        "502",
+        "503",
+        "504",
+    }
+)
+
+# Connection problems between the client and S3, which a later attempt may get past.
+_TRANSIENT_CONNECTION_ERRORS = (
+    BotoConnectionError,  # botocore: endpoint, connect timeout, proxy and SSL errors
+    ReadTimeoutError,
+    ConnectionClosedError,
+    IncompleteReadError,
+    ResponseStreamingError,
+)
+
+
+@dataclass(frozen=True)
+class RetryPolicy:
+    """How often and how long to retry one key after a transient S3 error.
+
+    A key gets at most ``max_attempts`` tries. The wait before retry ``n``
+    (counting from 1) is ``min(base_delay * backoff_factor ** (n - 1),
+    max_delay)`` seconds. Errors that are not transient are never retried.
+    """
+
+    max_attempts: int = 4
+    base_delay: float = 0.5
+    backoff_factor: float = 2.0
+    max_delay: float = 8.0
+
+    def __post_init__(self) -> None:
+        if self.max_attempts < 1:
+            raise ValueError("max_attempts must be at least 1")
+        if self.base_delay < 0 or self.max_delay < 0:
+            raise ValueError("delays must not be negative")
+        if self.backoff_factor < 1:
+            raise ValueError("backoff_factor must be at least 1")
+
+    def delay_before(self, retry: int) -> float:
+        """Seconds to wait before retry number ``retry`` (1 is the first retry)."""
+        return min(self.base_delay * self.backoff_factor ** (retry - 1), self.max_delay)
+
+
+def is_transient_error(exc: BaseException) -> bool:
+    """True when ``exc`` is an S3 error that is worth trying again."""
+    if isinstance(exc, ClientError):
+        error = exc.response.get("Error", {})
+        if str(error.get("Code", "")) in TRANSIENT_ERROR_CODES:
+            return True
+        status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+        return isinstance(status, int) and status >= 500
+    return isinstance(exc, _TRANSIENT_CONNECTION_ERRORS)
+
+
+class BatchKeyStatus(StrEnum):
+    """The outcome of one key in a batch: the restore statuses plus ``failed``."""
+
+    RESTORED = "restored"
+    ALREADY_CLEAN = "already_clean"
+    ALREADY_DELETED = "already_deleted"
+    NO_CLEAN_VERSION = "no_clean_version"
+    SOURCE_MISSING = "source_missing"
+    # Every attempt raised an error, and the error is recorded on the outcome.
+    FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class KeyOutcome:
+    """What happened to one key of a batch, with the number of attempts it took."""
+
+    key: str
+    status: BatchKeyStatus
+    attempts: int
+    result: RestoreResult | None = None
+    error_type: str | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+    retryable: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "key": self.key,
+            "status": str(self.status),
+            "attempts": self.attempts,
+            "result": self.result.to_dict() if self.result else None,
+            "error_type": self.error_type,
+            "error_code": self.error_code,
+            "error_message": self.error_message,
+            "retryable": self.retryable,
+        }
+
+
+@dataclass(frozen=True)
+class RestoreProgress:
+    """Sent to ``on_progress`` after each key of a batch is finished."""
+
+    bucket: str
+    completed: int
+    total: int
+    outcome: KeyOutcome
+    counts: Mapping[BatchKeyStatus, int]
+
+    @property
+    def key(self) -> str:
+        return self.outcome.key
+
+
+@dataclass(frozen=True)
+class BatchRestoreReport:
+    """The outcome of restoring many keys. ``to_dict`` gives a JSON-ready form."""
+
+    bucket: str
+    started_at: datetime
+    outcomes: tuple[KeyOutcome, ...]
+    duplicates_skipped: int
+    duration_seconds: float
+
+    @property
+    def total(self) -> int:
+        """The number of distinct keys in the batch."""
+        return len(self.outcomes)
+
+    def count(self, status: BatchKeyStatus) -> int:
+        return sum(1 for outcome in self.outcomes if outcome.status is status)
+
+    @property
+    def restored(self) -> int:
+        return self.count(BatchKeyStatus.RESTORED)
+
+    @property
+    def already_clean(self) -> int:
+        return self.count(BatchKeyStatus.ALREADY_CLEAN)
+
+    @property
+    def stayed_deleted(self) -> int:
+        return self.count(BatchKeyStatus.ALREADY_DELETED)
+
+    @property
+    def no_clean_version(self) -> int:
+        return self.count(BatchKeyStatus.NO_CLEAN_VERSION)
+
+    @property
+    def source_missing(self) -> int:
+        return self.count(BatchKeyStatus.SOURCE_MISSING)
+
+    @property
+    def failed(self) -> int:
+        return self.count(BatchKeyStatus.FAILED)
+
+    @property
+    def failed_keys(self) -> tuple[str, ...]:
+        """The keys that failed, in batch order, ready to pass to a new run."""
+        return tuple(o.key for o in self.outcomes if o.status is BatchKeyStatus.FAILED)
+
+    @property
+    def attempts(self) -> int:
+        """The total number of restore attempts across all keys."""
+        return sum(o.attempts for o in self.outcomes)
+
+    @property
+    def retries(self) -> int:
+        return self.attempts - self.total
+
+    @property
+    def all_succeeded(self) -> bool:
+        return self.failed == 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "bucket": self.bucket,
+            "started_at": _utc_text(self.started_at),
+            "total": self.total,
+            "restored": self.restored,
+            "already_clean": self.already_clean,
+            "stayed_deleted": self.stayed_deleted,
+            "no_clean_version": self.no_clean_version,
+            "source_missing": self.source_missing,
+            "failed": self.failed,
+            "failed_keys": list(self.failed_keys),
+            "duplicates_skipped": self.duplicates_skipped,
+            "attempts": self.attempts,
+            "retries": self.retries,
+            "duration_seconds": round(self.duration_seconds, 3),
+            "all_succeeded": self.all_succeeded,
+            "outcomes": [o.to_dict() for o in self.outcomes],
+        }
+
+
+def _error_code(exc: Exception) -> str | None:
+    if isinstance(exc, ClientError):
+        code = exc.response.get("Error", {}).get("Code")
+        return str(code) if code else None
+    return None
+
+
+def _restore_with_retries(
+    s3: S3RollbackClient,
+    bucket: str,
+    key: str,
+    started_at: datetime,
+    cfg: DetectorConfig,
+    page_size: int | None,
+    retry: RetryPolicy,
+    sleep: Callable[[float], None],
+) -> KeyOutcome:
+    attempts = 0
+    while True:
+        attempts += 1
+        try:
+            result = restore_key(s3, bucket, key, started_at, config=cfg, page_size=page_size)
+        except Exception as exc:
+            transient = is_transient_error(exc)
+            if transient and attempts < retry.max_attempts:
+                sleep(retry.delay_before(attempts))
+                continue
+            return KeyOutcome(
+                key=key,
+                status=BatchKeyStatus.FAILED,
+                attempts=attempts,
+                error_type=type(exc).__name__,
+                error_code=_error_code(exc),
+                error_message=str(exc),
+                retryable=transient,
+            )
+        return KeyOutcome(
+            key=key,
+            status=BatchKeyStatus(result.status.value),
+            attempts=attempts,
+            result=result,
+        )
+
+
+def restore_keys(
+    s3: S3RollbackClient,
+    bucket: str,
+    keys: Iterable[str],
+    started_at: datetime,
+    *,
+    config: DetectorConfig | None = None,
+    page_size: int | None = None,
+    retry: RetryPolicy | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    on_progress: Callable[[RestoreProgress], None] | None = None,
+) -> BatchRestoreReport:
+    """Restore every key in ``keys`` to its last clean version before ``started_at``.
+
+    Keys are restored one after another with ``restore_key``, in the order
+    given. Repeated keys are restored once, at their first position. A key that
+    fails with a transient S3 error is tried again as ``retry`` allows; because
+    ``restore_key`` is idempotent, a retry never writes a second copy. Any other
+    error, or a transient error that keeps coming back, is recorded on that key
+    as ``failed`` and the batch moves on to the next key. After each key,
+    ``on_progress`` receives a ``RestoreProgress`` with the running counts.
+
+    A single string is rejected, because it would be read as a list of
+    one-character keys. Errors raised by ``on_progress`` itself are not caught.
+    """
+    require_aware(started_at)
+    if isinstance(keys, str | bytes):
+        raise TypeError("keys must be a collection of keys, not a single string")
+    cfg = config or DetectorConfig()
+    policy = retry or RetryPolicy()
+
+    given = list(keys)
+    unique = list(dict.fromkeys(given))
+    total = len(unique)
+    outcomes: list[KeyOutcome] = []
+    counts: dict[BatchKeyStatus, int] = dict.fromkeys(BatchKeyStatus, 0)
+    started = time.monotonic()
+
+    for key in unique:
+        outcome = _restore_with_retries(s3, bucket, key, started_at, cfg, page_size, policy, sleep)
+        outcomes.append(outcome)
+        counts[outcome.status] += 1
+        if on_progress is not None:
+            on_progress(
+                RestoreProgress(
+                    bucket=bucket,
+                    completed=len(outcomes),
+                    total=total,
+                    outcome=outcome,
+                    counts=MappingProxyType(dict(counts)),
+                )
+            )
+
+    return BatchRestoreReport(
+        bucket=bucket,
+        started_at=started_at,
+        outcomes=tuple(outcomes),
+        duplicates_skipped=len(given) - total,
+        duration_seconds=time.monotonic() - started,
     )
