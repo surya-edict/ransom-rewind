@@ -246,6 +246,36 @@ a bad value makes the invocation fail with a clear error instead of being
 ignored. Without `BURST_TABLE` the handler only scores objects, and every
 suspicious result logs a warning that writes are not being counted.
 
+## Containment
+
+When an incident fires, [`src/ransom_rewind/containment.py`](src/ransom_rewind/containment.py)
+blocks the offending principal at the bucket policy level before rollback starts.
+
+- `deny_writer` adds an explicit `Deny` statement for the principal covering
+  write, delete, version-deletion and bucket-tampering actions
+  (`s3:PutObject`, `s3:PutObjectAcl`, `s3:DeleteObject`,
+  `s3:DeleteObjectVersion`, `s3:PutBucketPolicy`, `s3:DeleteBucketPolicy`,
+  `s3:PutBucketVersioning`) on both the bucket ARN and its objects
+  (`arn:aws:s3:::<bucket>` and `arn:aws:s3:::<bucket>/*`).
+- Each managed statement gets a deterministic alphanumeric `Sid` derived from
+  the principal (`RansomRewindDeny<hash>`). Running `deny_writer` twice for
+  the same principal is a no-op (`already_present`) and does not rewrite the
+  policy; if the action list changes, the statement is updated in place.
+- Existing statements and top-level policy fields are preserved, including
+  policies whose `Statement` field is a single JSON object rather than a list.
+  Wildcard principals (`*`) are rejected so containment cannot lock out the
+  response path.
+- `remove_deny` removes only that principal's managed statement. If no
+  statements remain, it deletes the bucket policy rather than writing an empty
+  statement list. Running it when no policy or statement exists is a safe no-op
+  (`not_present`).
+- `list_deny_statements` returns the managed Deny statements currently on a
+  bucket, and `contain_incident` applies `deny_writer` across every bucket in
+  an `Incident`.
+
+LocalStack stores the bucket policy Deny statement but does not enforce it, so
+the tests verify the stored policy document directly.
+
 ## Rollback
 
 Rollback starts by finding, for each affected key, the version to go back to.
@@ -339,7 +369,7 @@ incident, and returns a `BatchRestoreReport`:
 | Burst state in DynamoDB with conditional writes and TTL, with tests | Done |
 | Incidents raised by the handler when the burst rule fires, with tests | Done |
 | Detection write-up and strict type checks with mypy | Done |
-| Containment (bucket policy Deny) | Planned |
+| Containment (bucket policy Deny), with tests | Done |
 | Rollback: finding and restoring a key from its clean version, with tests | Done |
 | Rollback: batch restore across many keys with progress and retries, with tests | Done |
 | Step Functions orchestration and Terraform | Planned |
