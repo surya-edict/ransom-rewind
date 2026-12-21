@@ -4,7 +4,7 @@ One small step per day, about three weeks in total. Each step should leave the
 repository with passing tests and a passing lint check. Tick the box when the
 step is merged to `main`.
 
-Status: Day 12 done.
+Status: Day 13 done.
 
 ## Where things run
 
@@ -66,7 +66,7 @@ Things to keep in mind because of the emulator:
 - [x] **Day 12.** Containment (`containment.py`). Add and remove a Deny
   statement for the writer in the bucket policy. Must be safe to run twice and
   must keep the existing statements. Tests check the policy document.
-- [ ] **Day 13.** Orchestration in plain Python. One function that runs detect,
+- [x] **Day 13.** Orchestration in plain Python. One function that runs detect,
   contain, and roll back, with an end-to-end test on a moto bucket.
 - [ ] **Day 14.** Step Functions definition in `infra/state_machine.asl.json`.
   Tests check that every state links to a real next state and that each

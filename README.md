@@ -7,13 +7,13 @@ writer, and rolls the affected objects back to their last clean version. A
 nightly check then restores a sample of objects to prove the rollback works and
 records how long it took.
 
-The project is under development. So far the detection side is written: the
-scoring of single objects, the parsing of S3 events, and the Lambda handler
-that scores each new object and raises an incident when the burst rule, with
-its state in DynamoDB, fires. Rollback is written too: it finds the last clean
-version of each affected key, restores the key, and restores many keys in one
-pass with a progress report and safe retries. The [status](#status)
-table below shows what exists.
+The project is under development. Detection, containment, rollback, and
+plain-Python orchestration are written: the Lambda handler scores each new
+object and raises an incident when the burst rule (backed by DynamoDB) fires,
+containment adds an idempotent bucket policy Deny statement for the writer,
+rollback finds and restores the last clean version of each affected key with
+progress reporting and safe retries, and the orchestrator runs all three
+stages in one call. The [status](#status) table below shows what exists.
 The demo runs on [LocalStack](https://www.localstack.cloud/), a local AWS
 emulator, so no AWS account is needed. The Terraform will be plain AWS
 configuration, so the same files will also deploy to a real AWS account.
@@ -32,11 +32,12 @@ back, and check on a schedule that recovery works.
 
 ## How it works
 
-This is the design the project is working towards. Detection exists: the
-handler scores each new object, counts suspicious writes in DynamoDB and
-returns an incident when the burst rule fires. Rollback can find the version
-to restore and write it back, one key at a time or for many keys. Containment
-and verification are not written yet (see [Status](#status)).
+This is the design the project is working towards. Detection, containment,
+rollback, and plain-Python orchestration exist: one function can score each
+new object, track bursts in DynamoDB, block the offending principal in the
+bucket policy, and restore affected keys to their last clean version. Step
+Functions, Terraform, the simulator, and nightly verification are not written
+yet (see [Status](#status)).
 
 1. **Detection.** The bucket sends an event to EventBridge every time an object
    is created. A rule passes the event to a Lambda function, which reads the
@@ -357,6 +358,25 @@ incident, and returns a `BatchRestoreReport`:
   number of attempts and retries, and the duration. `failed_keys` lists the
   keys that failed, so a later run can restore just those keys.
 
+## Orchestration
+
+[`src/ransom_rewind/orchestrator.py`](src/ransom_rewind/orchestrator.py) wires
+detection, containment, and rollback together in plain Python, without needing
+Step Functions:
+
+- `process_event` takes one EventBridge "Object Created" event, an S3 client,
+  and a burst recorder (`BurstDetector` or `DynamoBurstStore`). Clean,
+  ignored, skipped, or below-threshold writes stop after detection with
+  `ResponseStatus.NO_INCIDENT`. When the burst rule fires, it runs containment
+  and rollback and returns an `OrchestrationResult`.
+- `respond_to_incident` takes an already-raised `Incident` and runs
+  containment across every affected bucket first, then restores the affected
+  keys in each bucket with `restore_keys`.
+- If every key finishes without error, the status is `responded`; if any key
+  fails rollback, the status is `partial` while the other keys and containment
+  still complete. Both `OrchestrationResult` and `IncidentResponse` expose
+  `to_dict()` for JSON logging or downstream consumers.
+
 ## Status
 
 | Part | Status |
@@ -372,6 +392,7 @@ incident, and returns a `BatchRestoreReport`:
 | Containment (bucket policy Deny), with tests | Done |
 | Rollback: finding and restoring a key from its clean version, with tests | Done |
 | Rollback: batch restore across many keys with progress and retries, with tests | Done |
+| Plain-Python orchestration (detect, contain, roll back), with end-to-end tests | Done |
 | Step Functions orchestration and Terraform | Planned |
 | Ransomware simulator for test buckets | Planned |
 | Nightly restore check with RTO and RPO | Planned |
