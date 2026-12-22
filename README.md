@@ -7,13 +7,15 @@ writer, and rolls the affected objects back to their last clean version. A
 nightly check then restores a sample of objects to prove the rollback works and
 records how long it took.
 
-The project is under development. Detection, containment, rollback, and
-plain-Python orchestration are written: the Lambda handler scores each new
-object and raises an incident when the burst rule (backed by DynamoDB) fires,
-containment adds an idempotent bucket policy Deny statement for the writer,
-rollback finds and restores the last clean version of each affected key with
-progress reporting and safe retries, and the orchestrator runs all three
-stages in one call. The [status](#status) table below shows what exists.
+The project is under development. Detection, containment, rollback,
+plain-Python orchestration, and the Step Functions state machine definition
+are written: the Lambda handler scores each new object and raises an incident
+when the burst rule (backed by DynamoDB) fires, containment adds an idempotent
+bucket policy Deny statement for the writer, rollback finds and restores the
+last clean version of each affected key with progress reporting and safe
+retries, the orchestrator runs all three stages in one call, and the ASL
+definition wires the stages together for Step Functions. The
+[status](#status) table below shows what exists.
 The demo runs on [LocalStack](https://www.localstack.cloud/), a local AWS
 emulator, so no AWS account is needed. The Terraform will be plain AWS
 configuration, so the same files will also deploy to a real AWS account.
@@ -33,11 +35,11 @@ back, and check on a schedule that recovery works.
 ## How it works
 
 This is the design the project is working towards. Detection, containment,
-rollback, and plain-Python orchestration exist: one function can score each
-new object, track bursts in DynamoDB, block the offending principal in the
-bucket policy, and restore affected keys to their last clean version. Step
-Functions, Terraform, the simulator, and nightly verification are not written
-yet (see [Status](#status)).
+rollback, plain-Python orchestration, and the Step Functions state machine
+definition exist: one function can score each new object, track bursts in
+DynamoDB, block the offending principal in the bucket policy, and restore
+affected keys to their last clean version. Terraform, the simulator, and
+nightly verification are not written yet (see [Status](#status)).
 
 1. **Detection.** The bucket sends an event to EventBridge every time an object
    is created. A rule passes the event to a Lambda function, which reads the
@@ -377,6 +379,47 @@ Step Functions:
   still complete. Both `OrchestrationResult` and `IncidentResponse` expose
   `to_dict()` for JSON logging or downstream consumers.
 
+## Step Functions
+
+[`infra/state_machine.asl.json`](infra/state_machine.asl.json) defines the
+incident response workflow in Amazon States Language:
+
+- `DetectObject` invokes the detection Lambda with the incoming EventBridge
+  event and stores the response at `$.detection`.
+- `CheckIncident` routes events with a non-null `$.detection.incident` to
+  `ContainWriter`; clean, ignored, skipped, and below-threshold events end at
+  `NoIncident`.
+- `ContainWriter` invokes the containment Lambda with `$.detection.incident`
+  and stores the result at `$.containment`, so the writer is blocked before
+  rollback starts.
+- `RollbackObjects` invokes the rollback Lambda with `$.detection.incident`
+  and `$.containment`, storing the summary at `$.rollback`.
+- `CheckRollbackOutcome` ends at `ResponseComplete` when `failed_count` is
+  zero (or absent), and fails at `PartialResponse` (`PartialRollback`) when
+  one or more keys fail to roll back.
+
+Each Lambda task retries transient service errors
+(`Lambda.ServiceException`, `Lambda.AWSLambdaException`,
+`Lambda.SdkClientException`, `Lambda.TooManyRequestsException`) up to three
+times with exponential backoff (`IntervalSeconds: 2`, `BackoffRate: 2.0`),
+and catches `States.ALL` to save the error at `$.error` and transition to
+`DetectionFailed`, `ContainmentFailed`, or `RollbackFailed`.
+
+The task `Resource` fields use three placeholders for Terraform
+`templatefile()` substitution:
+
+- `detect_lambda_arn`
+- `contain_lambda_arn`
+- `rollback_lambda_arn`
+
+[`tests/test_state_machine.py`](tests/test_state_machine.py) checks that the
+file is valid JSON, every state links to a real next state, all states are
+reachable and can terminate, every Lambda task has retry and catch rules,
+and the choice states route incidents and partial rollbacks properly. The
+definition has been executed on LocalStack 4.14.0 with stub Python 3.12
+Lambdas across the incident, no-incident, partial-rollback, and
+detection-failure paths.
+
 ## Status
 
 | Part | Status |
@@ -393,7 +436,8 @@ Step Functions:
 | Rollback: finding and restoring a key from its clean version, with tests | Done |
 | Rollback: batch restore across many keys with progress and retries, with tests | Done |
 | Plain-Python orchestration (detect, contain, roll back), with end-to-end tests | Done |
-| Step Functions orchestration and Terraform | Planned |
+| Step Functions state machine definition, with tests | Done |
+| Terraform configuration (bucket, DynamoDB, Lambda, IAM, Step Functions) | Planned |
 | Ransomware simulator for test buckets | Planned |
 | Nightly restore check with RTO and RPO | Planned |
 | Status page | Planned |

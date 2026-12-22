@@ -4,7 +4,7 @@ One small step per day, about three weeks in total. Each step should leave the
 repository with passing tests and a passing lint check. Tick the box when the
 step is merged to `main`.
 
-Status: Day 13 done.
+Status: Day 14 done.
 
 ## Where things run
 
@@ -68,7 +68,7 @@ Things to keep in mind because of the emulator:
   must keep the existing statements. Tests check the policy document.
 - [x] **Day 13.** Orchestration in plain Python. One function that runs detect,
   contain, and roll back, with an end-to-end test on a moto bucket.
-- [ ] **Day 14.** Step Functions definition in `infra/state_machine.asl.json`.
+- [x] **Day 14.** Step Functions definition in `infra/state_machine.asl.json`.
   Tests check that every state links to a real next state and that each
   Lambda task has a retry and a catch. Run it once on LocalStack.
 - [ ] **Day 15.** Terraform, part 1. Bucket with versioning, the EventBridge
