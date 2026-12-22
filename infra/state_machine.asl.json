@@ -1,0 +1,171 @@
+{
+  "Comment": "Ransom-Rewind incident response: detect suspicious S3 writes, contain the writer, and roll back affected objects.",
+  "StartAt": "DetectObject",
+  "States": {
+    "DetectObject": {
+      "Type": "Task",
+      "Comment": "Parse the EventBridge S3 Object Created event, score the object, and apply the burst rule.",
+      "Resource": "${detect_lambda_arn}",
+      "ResultPath": "$.detection",
+      "TimeoutSeconds": 60,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.error",
+          "Next": "DetectionFailed"
+        }
+      ],
+      "Next": "CheckIncident"
+    },
+    "CheckIncident": {
+      "Type": "Choice",
+      "Comment": "Proceed to containment only when detection raised an incident.",
+      "Choices": [
+        {
+          "And": [
+            {
+              "Variable": "$.detection.incident",
+              "IsPresent": true
+            },
+            {
+              "Variable": "$.detection.incident",
+              "IsNull": false
+            }
+          ],
+          "Next": "ContainWriter"
+        }
+      ],
+      "Default": "NoIncident"
+    },
+    "NoIncident": {
+      "Type": "Succeed",
+      "Comment": "Event was clean, ignored, skipped, or suspicious below the burst threshold."
+    },
+    "ContainWriter": {
+      "Type": "Task",
+      "Comment": "Add an idempotent bucket policy Deny statement for the offending principal before rollback runs.",
+      "Resource": "${contain_lambda_arn}",
+      "Parameters": {
+        "incident.$": "$.detection.incident"
+      },
+      "ResultPath": "$.containment",
+      "TimeoutSeconds": 60,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.error",
+          "Next": "ContainmentFailed"
+        }
+      ],
+      "Next": "RollbackObjects"
+    },
+    "RollbackObjects": {
+      "Type": "Task",
+      "Comment": "Restore affected keys in every affected bucket to their last clean version before incident.started_at.",
+      "Resource": "${rollback_lambda_arn}",
+      "Parameters": {
+        "incident.$": "$.detection.incident",
+        "containment.$": "$.containment"
+      },
+      "ResultPath": "$.rollback",
+      "TimeoutSeconds": 300,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.error",
+          "Next": "RollbackFailed"
+        }
+      ],
+      "Next": "CheckRollbackOutcome"
+    },
+    "CheckRollbackOutcome": {
+      "Type": "Choice",
+      "Comment": "Fail the execution when one or more affected keys could not be rolled back.",
+      "Choices": [
+        {
+          "And": [
+            {
+              "Variable": "$.rollback.failed_count",
+              "IsPresent": true
+            },
+            {
+              "Variable": "$.rollback.failed_count",
+              "NumericGreaterThan": 0
+            }
+          ],
+          "Next": "PartialResponse"
+        }
+      ],
+      "Default": "ResponseComplete"
+    },
+    "ResponseComplete": {
+      "Type": "Succeed",
+      "Comment": "Incident was contained and all affected objects finished rollback without errors."
+    },
+    "PartialResponse": {
+      "Type": "Fail",
+      "Error": "PartialRollback",
+      "Cause": "One or more affected objects failed to roll back."
+    },
+    "DetectionFailed": {
+      "Type": "Fail",
+      "Error": "DetectionFailed",
+      "Cause": "Detection Lambda failed."
+    },
+    "ContainmentFailed": {
+      "Type": "Fail",
+      "Error": "ContainmentFailed",
+      "Cause": "Containment Lambda failed."
+    },
+    "RollbackFailed": {
+      "Type": "Fail",
+      "Error": "RollbackFailed",
+      "Cause": "Rollback Lambda failed."
+    }
+  }
+}
