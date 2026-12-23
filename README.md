@@ -8,17 +8,18 @@ nightly check then restores a sample of objects to prove the rollback works and
 records how long it took.
 
 The project is under development. Detection, containment, rollback,
-plain-Python orchestration, and the Step Functions state machine definition
+plain-Python orchestration, the Step Functions state machine definition, and
+the core Terraform resources (bucket, EventBridge rule, and DynamoDB tables)
 are written: the Lambda handler scores each new object and raises an incident
 when the burst rule (backed by DynamoDB) fires, containment adds an idempotent
 bucket policy Deny statement for the writer, rollback finds and restores the
 last clean version of each affected key with progress reporting and safe
-retries, the orchestrator runs all three stages in one call, and the ASL
-definition wires the stages together for Step Functions. The
-[status](#status) table below shows what exists.
-The demo runs on [LocalStack](https://www.localstack.cloud/), a local AWS
-emulator, so no AWS account is needed. The Terraform will be plain AWS
-configuration, so the same files will also deploy to a real AWS account.
+retries, the orchestrator runs all three stages in one call, the ASL
+definition wires the stages together for Step Functions, and Terraform defines
+the storage, event rule, and tables. The [status](#status) table below shows
+what exists. The demo runs on [LocalStack](https://www.localstack.cloud/), a
+local AWS emulator, so no AWS account is needed. The Terraform is plain AWS
+configuration, so the same files deploy to a real AWS account.
 
 ## The problem
 
@@ -35,11 +36,13 @@ back, and check on a schedule that recovery works.
 ## How it works
 
 This is the design the project is working towards. Detection, containment,
-rollback, plain-Python orchestration, and the Step Functions state machine
-definition exist: one function can score each new object, track bursts in
-DynamoDB, block the offending principal in the bucket policy, and restore
-affected keys to their last clean version. Terraform, the simulator, and
-nightly verification are not written yet (see [Status](#status)).
+rollback, plain-Python orchestration, the Step Functions state machine
+definition, and the first part of the Terraform configuration exist: one
+function can score each new object, track bursts in DynamoDB, block the
+offending principal in the bucket policy, and restore affected keys to their
+last clean version. Terraform for Lambda, IAM, and Step Functions, along with
+the simulator and nightly verification, are not written yet (see
+[Status](#status)).
 
 1. **Detection.** The bucket sends an event to EventBridge every time an object
    is created. A rule passes the event to a Lambda function, which reads the
@@ -420,12 +423,60 @@ definition has been executed on LocalStack 4.14.0 with stub Python 3.12
 Lambdas across the incident, no-incident, partial-rollback, and
 detection-failure paths.
 
+## Terraform
+
+The Terraform files under [`infra/`](infra/) define the core AWS resources as
+plain AWS configuration, with no LocalStack endpoints hard-coded:
+
+- [`infra/versions.tf`](infra/versions.tf) requires Terraform 1.5 or newer,
+  pins `hashicorp/aws` to `~> 5.100` (v6 hangs on `tflocal apply` with
+  LocalStack 4.14.0), and declares a plain AWS provider.
+- [`infra/variables.tf`](infra/variables.tf) exposes `aws_region`,
+  `name_prefix`, optional `bucket_name`, `force_destroy` (default
+  `false`), and default resource `tags`.
+- [`infra/main.tf`](infra/main.tf) creates:
+  - A watched S3 bucket with versioning enabled, SSE-S3 (`AES256`) default
+    encryption, public access blocked, and EventBridge notifications enabled.
+  - An EventBridge rule matching `aws.s3` `Object Created` events for the
+    watched bucket (the Lambda target is added in the next step).
+  - A pay-per-request DynamoDB table (`<name_prefix>-burst-state`) with
+    partition key `principal` (`S`) and TTL enabled on `expires_at`,
+    matching `src/ransom_rewind/burst_store.py`.
+  - A pay-per-request DynamoDB table (`<name_prefix>-verification-results`)
+    with partition key `bucket` (`S`) and sort key `run_at` (`S`) for
+    nightly restore verification results.
+- [`infra/outputs.tf`](infra/outputs.tf) exports the bucket, rule, and table
+  names and ARNs.
+
+The demo runs on LocalStack using `tflocal`, which adds a temporary provider
+override at run time. Because the files stay plain AWS, the same configuration
+deploys to a real AWS account with plain `terraform`:
+
+```bash
+# Format and validate without an AWS account
+terraform fmt -check -recursive infra
+terraform -chdir=infra init -backend=false
+terraform -chdir=infra validate
+
+# Apply and destroy on LocalStack (after sourcing env.sh)
+cd infra
+tflocal init
+tflocal apply
+tflocal destroy
+```
+
+CI runs `terraform fmt -check -recursive infra`, `terraform init -backend=false`,
+and `terraform validate` on every push and pull request.
+[`tests/test_infra.py`](tests/test_infra.py) also checks the provider pin,
+absence of LocalStack settings, S3/EventBridge wiring, and DynamoDB key schemas
+without requiring the Terraform binary.
+
 ## Status
 
 | Part | Status |
 | --- | --- |
 | Scoring of single objects (entropy and file-type check) with tests | Done |
-| CI: lint and tests on Python 3.11 and 3.12 | Done |
+| CI: lint and tests on Python 3.11 and 3.12, plus Terraform format and validate | Done |
 | Burst rule (suspicious writes per principal in a time window) with tests | Done |
 | Parsing of EventBridge "Object Created" events with tests | Done |
 | Lambda handler: ranged read and scoring of each new object, with tests | Done |
@@ -437,7 +488,8 @@ detection-failure paths.
 | Rollback: batch restore across many keys with progress and retries, with tests | Done |
 | Plain-Python orchestration (detect, contain, roll back), with end-to-end tests | Done |
 | Step Functions state machine definition, with tests | Done |
-| Terraform configuration (bucket, DynamoDB, Lambda, IAM, Step Functions) | Planned |
+| Terraform: watched S3 bucket, EventBridge rule, and DynamoDB tables | Done |
+| Terraform: Lambda, IAM roles, and Step Functions state machine | Planned |
 | Ransomware simulator for test buckets | Planned |
 | Nightly restore check with RTO and RPO | Planned |
 | Status page | Planned |
@@ -468,7 +520,7 @@ on the package.
 Deployment uses LocalStack 4.14.0 in Docker, together with Terraform, the AWS
 CLI and `tflocal`. [docs/local-setup.md](docs/local-setup.md) explains how to
 install and start them, which environment variables to set, and how the
-emulator differs from real AWS. The Terraform files will not contain any
+emulator differs from real AWS. The Terraform files do not contain any
 LocalStack settings, so the same configuration can be applied to a real AWS
 account with plain `terraform`.
 
