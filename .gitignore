@@ -24,10 +24,12 @@ coverage.xml
 
 # Terraform
 .terraform/
+.terraform.lock.hcl
 *.tfstate
 *.tfstate.*
 *.tfvars
 !example.tfvars
+localstack_providers_override.tf
 crash.log
 
 # Editors and OS

@@ -1,0 +1,37 @@
+variable "aws_region" {
+  description = "AWS region to deploy resources into."
+  type        = string
+  default     = "us-east-1"
+}
+
+variable "name_prefix" {
+  description = "Prefix used when naming Ransom-Rewind resources."
+  type        = string
+  default     = "ransom-rewind"
+
+  validation {
+    condition     = can(regex("^[a-z0-9][a-z0-9-]{1,28}[a-z0-9]$", var.name_prefix))
+    error_message = "name_prefix must be 3 to 30 lowercase letters, digits, or hyphens, starting and ending with a letter or digit."
+  }
+}
+
+variable "bucket_name" {
+  description = "Optional explicit name for the watched S3 bucket. Leave empty to generate one using name_prefix, account ID, and region."
+  type        = string
+  default     = ""
+}
+
+variable "force_destroy" {
+  description = "Allow Terraform to destroy the watched bucket even when it contains objects. Keep false outside disposable test setups."
+  type        = bool
+  default     = false
+}
+
+variable "tags" {
+  description = "Default tags applied to all resources."
+  type        = map(string)
+  default = {
+    Project   = "ransom-rewind"
+    ManagedBy = "terraform"
+  }
+}
