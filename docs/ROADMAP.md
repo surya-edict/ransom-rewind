@@ -101,6 +101,14 @@ Things to keep in mind because of the emulator:
   diagram, a short demo GIF, and the emulator limits stated plainly. Tag
   `v0.1.0`.
 
+## Decisions
+
+- **EventBridge target (decided Dec 24, 2026).** EventBridge starts the Step
+  Functions state machine directly for each S3 upload, so detection runs once,
+  inside the state machine. The `detect` Lambda is not the EventBridge target
+  and does not start the state machine. Make this change before Day 21
+  (`make demo`), as a small part of an earlier day if it fits.
+
 ## Notes for each daily run
 
 - Work on the next unchecked item only. If it is too big, split it and tick
