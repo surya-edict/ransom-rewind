@@ -30,6 +30,7 @@ coverage.xml
 *.tfvars
 !example.tfvars
 localstack_providers_override.tf
+infra/.build/
 crash.log
 
 # Editors and OS

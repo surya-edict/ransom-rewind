@@ -47,7 +47,7 @@ resource "aws_s3_bucket_notification" "watched" {
 }
 
 # EventBridge rule matching S3 Object Created events for the watched bucket.
-# The Lambda target is attached in the next Terraform step.
+# The detection Lambda target is attached in lambda.tf.
 resource "aws_cloudwatch_event_rule" "object_created" {
   name        = "${var.name_prefix}-object-created"
   description = "Matches S3 Object Created events for the watched Ransom-Rewind bucket."

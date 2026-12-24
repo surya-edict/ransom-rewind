@@ -35,3 +35,21 @@ variable "tags" {
     ManagedBy = "terraform"
   }
 }
+
+variable "lambda_runtime" {
+  description = "Python runtime for the detection, containment, and rollback Lambda functions."
+  type        = string
+  default     = "python3.12"
+}
+
+variable "lambda_memory_mb" {
+  description = "Memory in MB allocated to each Lambda function."
+  type        = number
+  default     = 256
+}
+
+variable "log_retention_days" {
+  description = "Number of days to keep Lambda logs in CloudWatch Logs."
+  type        = number
+  default     = 14
+}

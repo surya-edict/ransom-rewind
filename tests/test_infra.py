@@ -80,3 +80,119 @@ def test_dynamodb_tables_match_application_schemas() -> None:
     assert 'range_key    = "run_at"' in verify
     assert 'name = "bucket"' in verify
     assert 'name = "run_at"' in verify
+
+
+def _all_tf() -> str:
+    return "\n".join(_read_tf_files().values())
+
+
+def test_day16_files_exist_and_archive_provider_is_declared() -> None:
+    present = {p.name for p in INFRA_DIR.iterdir() if p.is_file()}
+    assert {"lambda.tf", "iam.tf", "step_functions.tf"}.issubset(present)
+    versions = _read_tf_files()["versions.tf"]
+    assert 'source  = "hashicorp/archive"' in versions
+
+
+def test_lambda_package_is_built_from_source_at_plan_time() -> None:
+    lam = _read_tf_files()["lambda.tf"]
+    archive = _extract_block(lam, 'data "archive_file" "lambda"')
+    assert 'source_dir = "${path.module}/../src"' in archive
+    functions = _extract_block(lam, 'resource "aws_lambda_function" "response"')
+    assert "filename         = data.archive_file.lambda.output_path" in functions
+    assert "source_code_hash = data.archive_file.lambda.output_base64sha256" in functions
+    for handler in (
+        "ransom_rewind.handler.lambda_handler",
+        "ransom_rewind.lambda_tasks.contain_handler",
+        "ransom_rewind.lambda_tasks.rollback_handler",
+    ):
+        assert handler in lam
+    assert "BURST_TABLE = aws_dynamodb_table.burst_state.name" in functions
+
+
+def test_lambda_handlers_exist_in_package() -> None:
+    src = INFRA_DIR.parent / "src" / "ransom_rewind"
+    assert "def lambda_handler(" in (src / "handler.py").read_text(encoding="utf-8")
+    tasks = (src / "lambda_tasks.py").read_text(encoding="utf-8")
+    assert "def contain_handler(" in tasks
+    assert "def rollback_handler(" in tasks
+
+
+def test_eventbridge_rule_targets_detection_lambda() -> None:
+    lam = _read_tf_files()["lambda.tf"]
+    target = _extract_block(lam, 'resource "aws_cloudwatch_event_target" "detect"')
+    assert "rule      = aws_cloudwatch_event_rule.object_created.name" in target
+    assert 'arn       = aws_lambda_function.response["detect"].arn' in target
+
+    permission = _extract_block(lam, 'resource "aws_lambda_permission" "eventbridge_detect"')
+    assert 'principal     = "events.amazonaws.com"' in permission
+    assert 'action        = "lambda:InvokeFunction"' in permission
+    assert "source_arn    = aws_cloudwatch_event_rule.object_created.arn" in permission
+    assert 'aws_lambda_function.response["detect"].function_name' in permission
+
+
+def test_state_machine_uses_asl_template_with_all_lambda_arns() -> None:
+    sfn = _extract_block(
+        _read_tf_files()["step_functions.tf"], 'resource "aws_sfn_state_machine" "response"'
+    )
+    assert 'templatefile("${path.module}/state_machine.asl.json"' in sfn
+    for placeholder, step in (
+        ("detect_lambda_arn", "detect"),
+        ("contain_lambda_arn", "contain"),
+        ("rollback_lambda_arn", "rollback"),
+    ):
+        assert re.search(rf'{placeholder}\s+= aws_lambda_function\.response\["{step}"\]\.arn', sfn)
+    assert "role_arn = aws_iam_role.state_machine.arn" in sfn
+
+    asl = (INFRA_DIR / "state_machine.asl.json").read_text(encoding="utf-8")
+    assert set(re.findall(r"\$\{[a-z_]+\}", asl)) == {
+        "${detect_lambda_arn}",
+        "${contain_lambda_arn}",
+        "${rollback_lambda_arn}",
+    }
+
+
+def _policy(name: str) -> str:
+    return _extract_block(_read_tf_files()["iam.tf"], f'data "aws_iam_policy_document" "{name}"')
+
+
+def test_iam_policies_have_no_wildcard_resources_or_actions() -> None:
+    iam = _read_tf_files()["iam.tf"]
+    assert not re.search(r'resources\s*=\s*\[?\s*"\*"', iam)
+    assert not re.search(r'"[a-z0-9]+:\*"', iam)
+    assert '"*"' not in iam
+
+
+def test_lambda_roles_are_scoped_to_their_own_resources() -> None:
+    detect = _policy("detect")
+    assert "aws_s3_bucket.watched.arn}/*" in detect
+    assert "aws_dynamodb_table.burst_state.arn" in detect
+    assert "s3:PutObject" not in detect
+    assert "s3:PutBucketPolicy" not in detect
+
+    contain = _policy("contain")
+    assert '"s3:GetBucketPolicy", "s3:PutBucketPolicy"' in contain
+    assert "resources = [aws_s3_bucket.watched.arn]" in contain
+    assert "dynamodb:" not in contain
+
+    rollback = _policy("rollback")
+    assert '"s3:ListBucketVersions"' in rollback
+    assert '"s3:GetObject", "s3:GetObjectVersion", "s3:PutObject"' in rollback
+    assert "s3:PutBucketPolicy" not in rollback
+
+    for step in ("detect", "contain", "rollback"):
+        policy = _policy(step)
+        assert f"/aws/lambda/${{var.name_prefix}}-{step}:*" in policy
+        assert '"logs:CreateLogGroup"' not in policy
+
+
+def test_state_machine_role_only_invokes_the_response_functions() -> None:
+    sfn = _policy("state_machine")
+    assert 'actions = ["lambda:InvokeFunction"]' in sfn
+    assert "for fn in aws_lambda_function.response : fn.arn" in sfn
+    assert "s3:" not in sfn
+    assert "dynamodb:" not in sfn
+
+    assume = _policy("sfn_assume")
+    assert '"states.amazonaws.com"' in assume
+    assert "aws:SourceAccount" in assume
+    assert 'identifiers = ["lambda.amazonaws.com"]' in _policy("lambda_assume")

@@ -37,3 +37,38 @@ output "verification_results_table_arn" {
   description = "ARN of the DynamoDB table storing restore verification results."
   value       = aws_dynamodb_table.verification_results.arn
 }
+
+output "lambda_function_names" {
+  description = "Names of the detection, containment, and rollback Lambda functions, keyed by step."
+  value       = { for step, fn in aws_lambda_function.response : step => fn.function_name }
+}
+
+output "lambda_function_arns" {
+  description = "ARNs of the detection, containment, and rollback Lambda functions, keyed by step."
+  value       = { for step, fn in aws_lambda_function.response : step => fn.arn }
+}
+
+output "lambda_role_arns" {
+  description = "ARNs of the IAM roles used by the Lambda functions, keyed by step."
+  value       = { for step, role in aws_iam_role.lambda : step => role.arn }
+}
+
+output "lambda_log_group_names" {
+  description = "Names of the CloudWatch log groups for the Lambda functions, keyed by step."
+  value       = { for step, lg in aws_cloudwatch_log_group.lambda : step => lg.name }
+}
+
+output "state_machine_name" {
+  description = "Name of the incident response Step Functions state machine."
+  value       = aws_sfn_state_machine.response.name
+}
+
+output "state_machine_arn" {
+  description = "ARN of the incident response Step Functions state machine."
+  value       = aws_sfn_state_machine.response.arn
+}
+
+output "state_machine_role_arn" {
+  description = "ARN of the IAM role used by the state machine."
+  value       = aws_iam_role.state_machine.arn
+}
