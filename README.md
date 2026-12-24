@@ -438,15 +438,60 @@ plain AWS configuration, with no LocalStack endpoints hard-coded:
   - A watched S3 bucket with versioning enabled, SSE-S3 (`AES256`) default
     encryption, public access blocked, and EventBridge notifications enabled.
   - An EventBridge rule matching `aws.s3` `Object Created` events for the
-    watched bucket (the Lambda target is added in the next step).
+    watched bucket. Its target is the detection Lambda.
   - A pay-per-request DynamoDB table (`<name_prefix>-burst-state`) with
     partition key `principal` (`S`) and TTL enabled on `expires_at`,
     matching `src/ransom_rewind/burst_store.py`.
   - A pay-per-request DynamoDB table (`<name_prefix>-verification-results`)
     with partition key `bucket` (`S`) and sort key `run_at` (`S`) for
     nightly restore verification results.
+- [`infra/lambda.tf`](infra/lambda.tf) creates three Python 3.12 Lambda
+  functions, one per step of the state machine:
+  - `<name_prefix>-detect` runs `ransom_rewind.handler.lambda_handler` and gets
+    the burst table name in `BURST_TABLE`.
+  - `<name_prefix>-contain` runs `ransom_rewind.lambda_tasks.contain_handler`.
+  - `<name_prefix>-rollback` runs `ransom_rewind.lambda_tasks.rollback_handler`.
+
+  The deployment zip is built from `src/` by the `archive_file` data source
+  during `plan` or `apply`, so a fresh checkout needs no separate build step
+  and `terraform validate` works without any artifact. Each function gets its
+  own CloudWatch log group with a fixed retention. The same file adds the
+  EventBridge target that sends the rule's events to the detection Lambda, and
+  the `aws_lambda_permission` that lets only that rule invoke it.
+- [`infra/iam.tf`](infra/iam.tf) gives each Lambda its own role with only the
+  permissions that step uses, scoped to the watched bucket, the burst table,
+  and the function's own log group:
+  - detection: `s3:GetObject` and `s3:GetObjectVersion` on the bucket's
+    objects, `dynamodb:GetItem` and `dynamodb:PutItem` on the burst table, and
+    log writes.
+  - containment: `s3:GetBucketPolicy` and `s3:PutBucketPolicy` on the bucket,
+    and log writes.
+  - rollback: `s3:ListBucketVersions` on the bucket, `s3:GetObject`,
+    `s3:GetObjectVersion`, and `s3:PutObject` on its objects, and log writes.
+  - The state machine role can only call `lambda:InvokeFunction` on these
+    three functions, and only Step Functions in the same account can assume it.
+
+  No policy uses `*` as a resource or a wildcard action.
+- [`infra/step_functions.tf`](infra/step_functions.tf) creates the
+  `<name_prefix>-response` state machine from `state_machine.asl.json`, filling
+  in the three Lambda ARN placeholders with `templatefile`.
 - [`infra/outputs.tf`](infra/outputs.tf) exports the bucket, rule, and table
-  names and ARNs.
+  names and ARNs, the Lambda function, role, and log group names, and the
+  state machine name, ARN, and role ARN.
+
+The containment and rollback entry points are in
+[`src/ransom_rewind/lambda_tasks.py`](src/ransom_rewind/lambda_tasks.py). Both
+take the incident payload written by `Incident.to_dict`. The rollback result
+has a top-level `failed_count`, which `CheckRollbackOutcome` reads.
+
+On LocalStack 4.14.0, `tflocal apply` created all 25 resources. Uploading a
+file to the watched bucket reached the detection Lambda through S3,
+EventBridge, and the rule target: its log group recorded the scored result for
+that key. Ten random-byte uploads raised an incident in the detection log, and
+the burst state was written to DynamoDB. The state machine ran the detection
+step, and the containment and rollback functions added the Deny statement and
+restored overwritten files when invoked with an incident. `tflocal destroy`
+removed everything again.
 
 The demo runs on LocalStack using `tflocal`, which adds a temporary provider
 override at run time. Because the files stay plain AWS, the same configuration
@@ -489,7 +534,7 @@ without requiring the Terraform binary.
 | Plain-Python orchestration (detect, contain, roll back), with end-to-end tests | Done |
 | Step Functions state machine definition, with tests | Done |
 | Terraform: watched S3 bucket, EventBridge rule, and DynamoDB tables | Done |
-| Terraform: Lambda, IAM roles, and Step Functions state machine | Planned |
+| Terraform: Lambda functions, least-privilege IAM roles, EventBridge target, and Step Functions state machine | Done |
 | Ransomware simulator for test buckets | Planned |
 | Nightly restore check with RTO and RPO | Planned |
 | Status page | Planned |
