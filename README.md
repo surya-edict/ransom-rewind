@@ -37,11 +37,10 @@ back, and check on a schedule that recovery works.
 
 This is the design the project is working towards. Detection, containment,
 rollback, plain-Python orchestration, the Step Functions state machine
-definition, and the first part of the Terraform configuration exist: one
-function can score each new object, track bursts in DynamoDB, block the
+definition, the Terraform configuration, and the ransomware simulator exist:
+one function can score each new object, track bursts in DynamoDB, block the
 offending principal in the bucket policy, and restore affected keys to their
-last clean version. Terraform for Lambda, IAM, and Step Functions, along with
-the simulator and nightly verification, are not written yet (see
+last clean version. Nightly verification is not written yet (see
 [Status](#status)).
 
 1. **Detection.** The bucket sends an event to EventBridge every time an object
@@ -516,6 +515,32 @@ and `terraform validate` on every push and pull request.
 absence of LocalStack settings, S3/EventBridge wiring, and DynamoDB key schemas
 without requiring the Terraform binary.
 
+## Simulator
+
+[`scripts/simulate.py`](scripts/simulate.py) imitates a ransomware attack for
+demos and tests. It lists the objects in a bucket and overwrites each one with
+random bytes under the same key. On a versioned bucket the clean copies stay in
+the version history, and the new versions have high entropy and content that no
+longer matches the file extension, so the detector flags them.
+
+The script only runs on test buckets: the bucket name must start with
+`ransom-rewind-test`, the name used in
+[docs/local-setup.md](docs/local-setup.md). Any other name is refused before the
+script makes an S3 call, and the command exits with a non-zero status.
+
+```bash
+# Show what would be overwritten, without writing anything
+python scripts/simulate.py --bucket ransom-rewind-test --dry-run
+
+# Overwrite up to 20 objects under docs/
+python scripts/simulate.py --bucket ransom-rewind-test --prefix docs/ --limit 20
+```
+
+By default each object keeps its size, or grows to 4096 bytes if it is smaller,
+so the entropy stays reliably high. `--size` writes a fixed number of bytes
+instead. `--endpoint-url` defaults to `AWS_ENDPOINT_URL`, and `--region`
+defaults to `AWS_REGION` or `AWS_DEFAULT_REGION`.
+
 ## Status
 
 | Part | Status |
@@ -535,7 +560,7 @@ without requiring the Terraform binary.
 | Step Functions state machine definition, with tests | Done |
 | Terraform: watched S3 bucket, EventBridge rule, and DynamoDB tables | Done |
 | Terraform: Lambda functions, least-privilege IAM roles, EventBridge target, and Step Functions state machine | Done |
-| Ransomware simulator for test buckets | Planned |
+| Ransomware simulator for test buckets | Done |
 | Nightly restore check with RTO and RPO | Planned |
 | Status page | Planned |
 | Local demo and screenshots | Planned |

@@ -4,7 +4,7 @@ One small step per day, about three weeks in total. Each step should leave the
 repository with passing tests and a passing lint check. Tick the box when the
 step is merged to `main`.
 
-Status: Day 16 done.
+Status: Day 17 done.
 
 ## Where things run
 
@@ -81,7 +81,7 @@ Things to keep in mind because of the emulator:
 - [x] **Day 16.** Terraform, part 2. Lambda, IAM roles with least privilege, and
   the state machine. Apply on LocalStack and check that an upload reaches the
   Lambda.
-- [ ] **Day 17.** Ransomware simulator in `scripts/simulate.py`. Writes random
+- [x] **Day 17.** Ransomware simulator in `scripts/simulate.py`. Writes random
   bytes over files in a test bucket only. Refuses to run on any bucket whose
   name does not start with the test prefix.
 - [ ] **Day 18.** Restore verifier (`verifier.py`). Restore a random sample into
