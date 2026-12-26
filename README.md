@@ -541,6 +541,26 @@ so the entropy stays reliably high. `--size` writes a fixed number of bytes
 instead. `--endpoint-url` defaults to `AWS_ENDPOINT_URL`, and `--region`
 defaults to `AWS_REGION` or `AWS_DEFAULT_REGION`.
 
+## Restore verifier
+
+[`src/ransom_rewind/verifier.py`](src/ransom_rewind/verifier.py) checks that
+objects in the watched bucket can actually be restored without corruption.
+`verify_restore` lists live keys in the source bucket, picks a random sample
+(default 10 keys), restores each sampled object into a separate scratch bucket,
+reads the restored copy back, and compares the SHA-256 hashes of the original
+and restored bytes.
+
+On a versioned bucket each key is read back using its `VersionId` before being
+written to the scratch bucket, exercising the same versioned read path that
+rollback relies on. Scratch copies are written under a run-scoped prefix
+(`verify/<run_id>/<key>`) and deleted once checked unless `cleanup=False` is
+passed. Refusing to run when the source and scratch buckets are the same
+prevents test restores from touching the watched bucket.
+
+Each run returns a `VerificationReport` with wall-clock duration, per-key
+results (`verified`, `mismatch`, `missing`, or `error`), and the oldest and
+newest verified object timestamps, ready for recording RTO and RPO metrics.
+
 ## Status
 
 | Part | Status |
@@ -561,7 +581,8 @@ defaults to `AWS_REGION` or `AWS_DEFAULT_REGION`.
 | Terraform: watched S3 bucket, EventBridge rule, and DynamoDB tables | Done |
 | Terraform: Lambda functions, least-privilege IAM roles, EventBridge target, and Step Functions state machine | Done |
 | Ransomware simulator for test buckets | Done |
-| Nightly restore check with RTO and RPO | Planned |
+| Restore verifier (random sample to scratch bucket, SHA-256 check), with tests | Done |
+| Nightly restore check with RTO and RPO in DynamoDB | Planned |
 | Status page | Planned |
 | Local demo and screenshots | Planned |
 

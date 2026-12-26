@@ -4,7 +4,7 @@ One small step per day, about three weeks in total. Each step should leave the
 repository with passing tests and a passing lint check. Tick the box when the
 step is merged to `main`.
 
-Status: Day 17 done.
+Status: Day 18 done.
 
 ## Where things run
 
@@ -84,7 +84,7 @@ Things to keep in mind because of the emulator:
 - [x] **Day 17.** Ransomware simulator in `scripts/simulate.py`. Writes random
   bytes over files in a test bucket only. Refuses to run on any bucket whose
   name does not start with the test prefix.
-- [ ] **Day 18.** Restore verifier (`verifier.py`). Restore a random sample into
+- [x] **Day 18.** Restore verifier (`verifier.py`). Restore a random sample into
   a scratch bucket and compare SHA-256 hashes with the originals.
 - [ ] **Day 19.** Record RTO and RPO for each verification run in DynamoDB.
   Schedule the nightly run with EventBridge in Terraform.
