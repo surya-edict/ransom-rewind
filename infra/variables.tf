@@ -53,3 +53,20 @@ variable "log_retention_days" {
   type        = number
   default     = 14
 }
+
+variable "verification_schedule" {
+  description = "EventBridge schedule expression (UTC) for the nightly restore verification."
+  type        = string
+  default     = "cron(0 2 * * ? *)"
+}
+
+variable "verification_sample_size" {
+  description = "Number of objects the nightly restore verification samples from the watched bucket."
+  type        = number
+  default     = 10
+
+  validation {
+    condition     = var.verification_sample_size >= 1 && floor(var.verification_sample_size) == var.verification_sample_size
+    error_message = "verification_sample_size must be a whole number of at least 1."
+  }
+}

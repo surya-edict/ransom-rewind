@@ -72,3 +72,18 @@ output "state_machine_role_arn" {
   description = "ARN of the IAM role used by the state machine."
   value       = aws_iam_role.state_machine.arn
 }
+
+output "scratch_bucket_name" {
+  description = "Name of the scratch bucket that receives restored copies during verification."
+  value       = aws_s3_bucket.scratch.id
+}
+
+output "verification_function_name" {
+  description = "Name of the Lambda function that runs the nightly restore verification."
+  value       = aws_lambda_function.verify.function_name
+}
+
+output "nightly_verification_rule_name" {
+  description = "Name of the EventBridge rule that schedules the nightly restore verification."
+  value       = aws_cloudwatch_event_rule.nightly_verification.name
+}

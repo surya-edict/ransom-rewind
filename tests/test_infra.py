@@ -156,7 +156,8 @@ def _policy(name: str) -> str:
 
 
 def test_iam_policies_have_no_wildcard_resources_or_actions() -> None:
-    iam = _read_tf_files()["iam.tf"]
+    tf = _read_tf_files()
+    iam = tf["iam.tf"] + tf["verification.tf"]
     assert not re.search(r'resources\s*=\s*\[?\s*"\*"', iam)
     assert not re.search(r'"[a-z0-9]+:\*"', iam)
     assert '"*"' not in iam
@@ -196,3 +197,55 @@ def test_state_machine_role_only_invokes_the_response_functions() -> None:
     assert '"states.amazonaws.com"' in assume
     assert "aws:SourceAccount" in assume
     assert 'identifiers = ["lambda.amazonaws.com"]' in _policy("lambda_assume")
+
+
+def test_nightly_verification_has_scratch_bucket_lambda_and_schedule() -> None:
+    tf = _read_tf_files()
+    assert "verification.tf" in tf
+    verify = tf["verification.tf"]
+
+    scratch = _extract_block(verify, 'resource "aws_s3_bucket" "scratch"')
+    assert "local.scratch_bucket_name" in scratch
+    public = _extract_block(verify, 'resource "aws_s3_bucket_public_access_block" "scratch"')
+    assert "restrict_public_buckets = true" in public
+
+    function = _extract_block(verify, 'resource "aws_lambda_function" "verify"')
+    assert 'handler       = "ransom_rewind.verification_store.verify_handler"' in function
+    for setting in ("SOURCE_BUCKET", "SCRATCH_BUCKET", "VERIFICATION_TABLE", "SAMPLE_SIZE"):
+        assert setting in function
+    assert "aws_s3_bucket.scratch.id" in function
+    assert "aws_dynamodb_table.verification_results.name" in function
+
+    rule = _extract_block(verify, 'resource "aws_cloudwatch_event_rule" "nightly_verification"')
+    assert "schedule_expression = var.verification_schedule" in rule
+    target = _extract_block(verify, 'resource "aws_cloudwatch_event_target" "nightly_verification"')
+    assert "arn       = aws_lambda_function.verify.arn" in target
+    permission = _extract_block(verify, 'resource "aws_lambda_permission" "nightly_verification"')
+    assert 'principal     = "events.amazonaws.com"' in permission
+    assert "aws_cloudwatch_event_rule.nightly_verification.arn" in permission
+
+    variables = tf["variables.tf"]
+    schedule = _extract_block(variables, 'variable "verification_schedule"')
+    assert 'default     = "cron(0 2 * * ? *)"' in schedule
+
+    src = INFRA_DIR.parent / "src" / "ransom_rewind" / "verification_store.py"
+    assert "def verify_handler(" in src.read_text(encoding="utf-8")
+
+
+def test_verification_role_cannot_write_to_the_watched_bucket() -> None:
+    verify = _extract_block(
+        _read_tf_files()["verification.tf"], 'data "aws_iam_policy_document" "verify"'
+    )
+    assert '"s3:ListBucket"' in verify
+    assert '"s3:PutObject", "s3:GetObject", "s3:DeleteObject"' in verify
+    assert "aws_s3_bucket.scratch.arn}/*" in verify
+    assert 'actions   = ["dynamodb:PutItem"]' in verify
+    assert "aws_dynamodb_table.verification_results.arn" in verify
+    assert "s3:PutBucketPolicy" not in verify
+    assert '"logs:CreateLogGroup"' not in verify
+
+    # The watched bucket is only read: its objects are never written or deleted.
+    assert verify.count("s3:PutObject") == 1
+    assert verify.count("s3:DeleteObject") == 1
+    scratch_writes = verify[verify.index('"ManageScratchCopies"') :]
+    assert "s3:PutObject" in scratch_writes and "s3:DeleteObject" in scratch_writes

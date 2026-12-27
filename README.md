@@ -9,14 +9,16 @@ records how long it took.
 
 The project is under development. Detection, containment, rollback,
 plain-Python orchestration, the Step Functions state machine definition, and
-the core Terraform resources (bucket, EventBridge rule, and DynamoDB tables)
+the Terraform resources (bucket, EventBridge rule, DynamoDB tables, Lambda
+functions, IAM roles, state machine, and the nightly verification schedule)
 are written: the Lambda handler scores each new object and raises an incident
 when the burst rule (backed by DynamoDB) fires, containment adds an idempotent
 bucket policy Deny statement for the writer, rollback finds and restores the
 last clean version of each affected key with progress reporting and safe
 retries, the orchestrator runs all three stages in one call, the ASL
-definition wires the stages together for Step Functions, and Terraform defines
-the storage, event rule, and tables. The [status](#status) table below shows
+definition wires the stages together for Step Functions, Terraform defines
+the infrastructure, and the nightly verification records RTO and RPO in
+DynamoDB. The [status](#status) table below shows
 what exists. The demo runs on [LocalStack](https://www.localstack.cloud/), a
 local AWS emulator, so no AWS account is needed. The Terraform is plain AWS
 configuration, so the same files deploy to a real AWS account.
@@ -37,11 +39,12 @@ back, and check on a schedule that recovery works.
 
 This is the design the project is working towards. Detection, containment,
 rollback, plain-Python orchestration, the Step Functions state machine
-definition, the Terraform configuration, and the ransomware simulator exist:
-one function can score each new object, track bursts in DynamoDB, block the
-offending principal in the bucket policy, and restore affected keys to their
-last clean version. Nightly verification is not written yet (see
-[Status](#status)).
+definition, the Terraform configuration, the ransomware simulator, the restore
+verifier, and the nightly verification run exist: one function can score each
+new object, track bursts in DynamoDB, block the offending principal in the
+bucket policy, and restore affected keys to their last clean version, and a
+scheduled Lambda restores a sample and records the RTO and RPO of each run
+(see [Status](#status)).
 
 1. **Detection.** The bucket sends an event to EventBridge every time an object
    is created. A rule passes the event to a Lambda function, which reads the
@@ -509,6 +512,27 @@ tflocal apply
 tflocal destroy
 ```
 
+[`infra/verification.tf`](infra/verification.tf) adds the nightly restore
+check:
+
+- A scratch bucket (`<name_prefix>-scratch-<account>-<region>`) with public
+  access blocked and SSE-S3 encryption, which receives the restored copies.
+- The `<name_prefix>-verify` Lambda, which runs
+  `ransom_rewind.verification_store.verify_handler` with `SOURCE_BUCKET`,
+  `SCRATCH_BUCKET`, `VERIFICATION_TABLE`, and `SAMPLE_SIZE` in its
+  environment, and its own log group.
+- A role for that function that can list and read the watched bucket, write,
+  read, and delete objects in the scratch bucket, and put items in the
+  verification results table. It cannot write to the watched bucket.
+- An EventBridge rule `<name_prefix>-nightly-verification` with the schedule
+  `var.verification_schedule` (default `cron(0 2 * * ? *)`, 02:00 UTC), its
+  target, and the permission that lets only that rule invoke the function.
+
+`verification_sample_size` (default 10) sets how many objects each run
+samples. With these additions, `tflocal apply` on LocalStack 4.14.0 created
+35 resources, and invoking the verification function recorded a run in the
+results table.
+
 CI runs `terraform fmt -check -recursive infra`, `terraform init -backend=false`,
 and `terraform validate` on every push and pull request.
 [`tests/test_infra.py`](tests/test_infra.py) also checks the provider pin,
@@ -561,6 +585,45 @@ Each run returns a `VerificationReport` with wall-clock duration, per-key
 results (`verified`, `mismatch`, `missing`, or `error`), and the oldest and
 newest verified object timestamps, ready for recording RTO and RPO metrics.
 
+## Nightly verification and RTO/RPO records
+
+[`src/ransom_rewind/verification_store.py`](src/ransom_rewind/verification_store.py)
+records the result of each verification run in the
+`<name_prefix>-verification-results` table and provides `verify_handler`, the
+Lambda entry point that the nightly schedule invokes.
+
+- **RTO** is the wall-clock duration of the verification run in seconds:
+  listing the bucket, sampling, restoring each sampled object into the scratch
+  bucket, reading it back, and comparing hashes.
+- **RPO** is the age, at the start of the run, of the newest object version
+  that was restored and verified, in seconds. It says how recent the data is
+  that the run proved can be recovered. If no sampled object verified, the RPO
+  is unknown and left out of the item.
+
+Each item uses the table's keys: `bucket` is the checked bucket, and
+`run_at` is the UTC start time in a fixed-width form followed by `#` and the
+run id, so items sort by time. The item also stores the run id, scratch
+bucket, start and finish times, object and sample counts, the counts per
+outcome, whether the run passed, and the newest and oldest verified
+timestamps. Writing the same report again overwrites the same item, so a retry
+does not add a duplicate. `latest_verification` returns the newest run for a
+bucket, which the status page will read.
+
+`verify_handler` reads `SOURCE_BUCKET`, `SCRATCH_BUCKET`,
+`VERIFICATION_TABLE`, and optionally `SAMPLE_SIZE` (default 10) from its
+environment, runs the verification, stores the record, and returns it. A run
+that finds a mismatch, a missing object, or an error is still recorded, with
+`passed` set to false.
+
+On LocalStack 4.14.0, after `tflocal apply` and uploading 15 text files, a
+direct invocation of `ransom-rewind-verify` sampled 10 objects, verified all
+10, and wrote one item with `rto_seconds` 0.146043 and `rpo_seconds`
+7.409601. These are emulator timings. The EventBridge rule and its Lambda
+target were created with the schedule `cron(0 2 * * ? *)`, but LocalStack
+4.14.0 did not fire the rule when it was temporarily changed to
+`rate(1 minute)` and watched for about three minutes, so the scheduled
+trigger itself was not observed on the emulator.
+
 ## Status
 
 | Part | Status |
@@ -582,7 +645,7 @@ newest verified object timestamps, ready for recording RTO and RPO metrics.
 | Terraform: Lambda functions, least-privilege IAM roles, EventBridge target, and Step Functions state machine | Done |
 | Ransomware simulator for test buckets | Done |
 | Restore verifier (random sample to scratch bucket, SHA-256 check), with tests | Done |
-| Nightly restore check with RTO and RPO in DynamoDB | Planned |
+| Nightly restore check with RTO and RPO in DynamoDB, scheduled in Terraform, with tests | Done |
 | Status page | Planned |
 | Local demo and screenshots | Planned |
 

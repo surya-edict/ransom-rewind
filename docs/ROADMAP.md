@@ -4,7 +4,7 @@ One small step per day, about three weeks in total. Each step should leave the
 repository with passing tests and a passing lint check. Tick the box when the
 step is merged to `main`.
 
-Status: Day 18 done.
+Status: Day 19 done.
 
 ## Where things run
 
@@ -86,7 +86,7 @@ Things to keep in mind because of the emulator:
   name does not start with the test prefix.
 - [x] **Day 18.** Restore verifier (`verifier.py`). Restore a random sample into
   a scratch bucket and compare SHA-256 hashes with the originals.
-- [ ] **Day 19.** Record RTO and RPO for each verification run in DynamoDB.
+- [x] **Day 19.** Record RTO and RPO for each verification run in DynamoDB.
   Schedule the nightly run with EventBridge in Terraform.
 - [ ] **Day 20.** Status page in `status/`. Plain HTML and a little JavaScript
   that shows the last verified restore, its duration, and the sample size.
