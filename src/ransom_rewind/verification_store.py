@@ -289,7 +289,8 @@ def latest_verification(
         raise ValueError("bucket must be non-empty")
     response = dynamodb_client.query(
         TableName=table_name,
-        KeyConditionExpression="bucket = :bucket",
+        KeyConditionExpression="#bucket = :bucket",
+        ExpressionAttributeNames={"#bucket": "bucket"},
         ExpressionAttributeValues={":bucket": {"S": bucket}},
         ScanIndexForward=False,
         Limit=1,

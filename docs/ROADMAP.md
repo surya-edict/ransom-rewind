@@ -4,7 +4,7 @@ One small step per day, about three weeks in total. Each step should leave the
 repository with passing tests and a passing lint check. Tick the box when the
 step is merged to `main`.
 
-Status: Day 19 done.
+Status: Day 20 done. EventBridge now starts the state machine directly.
 
 ## Where things run
 
@@ -88,7 +88,7 @@ Things to keep in mind because of the emulator:
   a scratch bucket and compare SHA-256 hashes with the originals.
 - [x] **Day 19.** Record RTO and RPO for each verification run in DynamoDB.
   Schedule the nightly run with EventBridge in Terraform.
-- [ ] **Day 20.** Status page in `status/`. Plain HTML and a little JavaScript
+- [x] **Day 20.** Status page in `status/`. Plain HTML and a little JavaScript
   that shows the last verified restore, its duration, and the sample size.
   Serve it locally and read its data from LocalStack.
 - [ ] **Day 21.** Full local run. Add `make demo`, which starts from a clean
@@ -108,6 +108,8 @@ Things to keep in mind because of the emulator:
   inside the state machine. The `detect` Lambda is not the EventBridge target
   and does not start the state machine. Make this change before Day 21
   (`make demo`), as a small part of an earlier day if it fits.
+  Done on Day 20: the rule target is the state machine, with a role that can
+  only start it.
 
 ## Notes for each daily run
 

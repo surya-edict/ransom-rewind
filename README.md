@@ -17,8 +17,8 @@ bucket policy Deny statement for the writer, rollback finds and restores the
 last clean version of each affected key with progress reporting and safe
 retries, the orchestrator runs all three stages in one call, the ASL
 definition wires the stages together for Step Functions, Terraform defines
-the infrastructure, and the nightly verification records RTO and RPO in
-DynamoDB. The [status](#status) table below shows
+the infrastructure, the nightly verification records RTO and RPO in
+DynamoDB, and a status page shows the latest verification run. The [status](#status) table below shows
 what exists. The demo runs on [LocalStack](https://www.localstack.cloud/), a
 local AWS emulator, so no AWS account is needed. The Terraform is plain AWS
 configuration, so the same files deploy to a real AWS account.
@@ -43,11 +43,13 @@ definition, the Terraform configuration, the ransomware simulator, the restore
 verifier, and the nightly verification run exist: one function can score each
 new object, track bursts in DynamoDB, block the offending principal in the
 bucket policy, and restore affected keys to their last clean version, and a
-scheduled Lambda restores a sample and records the RTO and RPO of each run
+scheduled Lambda restores a sample and records the RTO and RPO of each run,
+and the status page shows the latest run
 (see [Status](#status)).
 
 1. **Detection.** The bucket sends an event to EventBridge every time an object
-   is created. A rule passes the event to a Lambda function, which reads the
+   is created. A rule starts the Step Functions state machine, whose first
+   step is the detection Lambda. It reads the
    first 64 KiB of the new object and gives it a score (see
    [Scoring](#scoring)). One suspicious object is only a hint, so the function
    also counts suspicious writes per principal in a short time window. When the
@@ -440,7 +442,8 @@ plain AWS configuration, with no LocalStack endpoints hard-coded:
   - A watched S3 bucket with versioning enabled, SSE-S3 (`AES256`) default
     encryption, public access blocked, and EventBridge notifications enabled.
   - An EventBridge rule matching `aws.s3` `Object Created` events for the
-    watched bucket. Its target is the detection Lambda.
+    watched bucket. Its target is the Step Functions state machine (see
+    [`infra/step_functions.tf`](infra/step_functions.tf)).
   - A pay-per-request DynamoDB table (`<name_prefix>-burst-state`) with
     partition key `principal` (`S`) and TTL enabled on `expires_at`,
     matching `src/ransom_rewind/burst_store.py`.
@@ -457,9 +460,8 @@ plain AWS configuration, with no LocalStack endpoints hard-coded:
   The deployment zip is built from `src/` by the `archive_file` data source
   during `plan` or `apply`, so a fresh checkout needs no separate build step
   and `terraform validate` works without any artifact. Each function gets its
-  own CloudWatch log group with a fixed retention. The same file adds the
-  EventBridge target that sends the rule's events to the detection Lambda, and
-  the `aws_lambda_permission` that lets only that rule invoke it.
+  own CloudWatch log group with a fixed retention. The detection Lambda is
+  invoked only by the state machine.
 - [`infra/iam.tf`](infra/iam.tf) gives each Lambda its own role with only the
   permissions that step uses, scoped to the watched bucket, the burst table,
   and the function's own log group:
@@ -494,6 +496,18 @@ the burst state was written to DynamoDB. The state machine ran the detection
 step, and the containment and rollback functions added the Deny statement and
 restored overwritten files when invoked with an incident. `tflocal destroy`
 removed everything again.
+
+EventBridge now starts the state machine directly instead of invoking the
+detection Lambda, so each upload is detected once, inside the state machine.
+[`infra/step_functions.tf`](infra/step_functions.tf) holds the target, which
+uses the `<name_prefix>-eventbridge` role from
+[`infra/iam.tf`](infra/iam.tf). That role can only call
+`states:StartExecution` on the response state machine, and only EventBridge
+in the same account can assume it. The old target and invoke permission for
+the detection Lambda were removed. On LocalStack 4.14.0, after `tflocal
+apply` created 48 resources, three uploads to the watched bucket started
+three executions, all of which succeeded, and the detection Lambda was
+invoked three times, once per upload.
 
 The demo runs on LocalStack using `tflocal`, which adds a temporary provider
 override at run time. Because the files stay plain AWS, the same configuration
@@ -624,6 +638,39 @@ target were created with the schedule `cron(0 2 * * ? *)`, but LocalStack
 `rate(1 minute)` and watched for about three minutes, so the scheduled
 trigger itself was not observed on the emulator.
 
+## Status page
+
+The status page in [`status/`](status/) is plain HTML and a small JavaScript
+file. It shows the last verified restore: whether it passed, when it started,
+the restore duration (RTO), the recovery point (RPO), the sample size, the
+counts per outcome, and the run id. The page refreshes every 60 seconds.
+
+A browser cannot read DynamoDB directly, so
+[`src/ransom_rewind/status_server.py`](src/ransom_rewind/status_server.py)
+serves the files and one JSON endpoint, `/api/latest`, which returns the
+newest record for the bucket from the verification results table. It uses the
+standard library HTTP server and the default boto3 client, so it reads
+LocalStack when `AWS_ENDPOINT_URL` points at it. If the table cannot be read,
+the endpoint returns 502 with a short error and the details go to the server
+log.
+
+```bash
+python -m ransom_rewind.status_server \\
+  --bucket <watched bucket> \\
+  --table ransom-rewind-verification-results \\
+  --port 8080
+```
+
+Then open `http://127.0.0.1:8080/`.
+
+On LocalStack 4.14.0, after applying the Terraform, uploading three files and
+invoking `ransom-rewind-verify`, the page showed a passed run with an RTO of
+0.06 s, an RPO of 32.38 s, and a sample of 3 of 3 objects. These are emulator
+timings. This check found that `latest_verification` used `bucket`, a
+DynamoDB reserved word, directly in its key condition. moto accepted it, but
+LocalStack rejected the query, so the condition now uses an expression
+attribute name.
+
 ## Status
 
 | Part | Status |
@@ -643,10 +690,11 @@ trigger itself was not observed on the emulator.
 | Step Functions state machine definition, with tests | Done |
 | Terraform: watched S3 bucket, EventBridge rule, and DynamoDB tables | Done |
 | Terraform: Lambda functions, least-privilege IAM roles, EventBridge target, and Step Functions state machine | Done |
+| EventBridge starts the state machine directly, so each upload is detected once | Done |
 | Ransomware simulator for test buckets | Done |
 | Restore verifier (random sample to scratch bucket, SHA-256 check), with tests | Done |
 | Nightly restore check with RTO and RPO in DynamoDB, scheduled in Terraform, with tests | Done |
-| Status page | Planned |
+| Status page reading the latest verification run, with tests | Done |
 | Local demo and screenshots | Planned |
 
 The day-by-day plan is in [docs/ROADMAP.md](docs/ROADMAP.md).
