@@ -70,18 +70,3 @@ resource "aws_lambda_function" "response" {
     aws_iam_role_policy.lambda,
   ]
 }
-
-# Send S3 Object Created events for the watched bucket to the detection Lambda.
-resource "aws_cloudwatch_event_target" "detect" {
-  rule      = aws_cloudwatch_event_rule.object_created.name
-  target_id = "detect"
-  arn       = aws_lambda_function.response["detect"].arn
-}
-
-resource "aws_lambda_permission" "eventbridge_detect" {
-  statement_id  = "AllowEventBridgeObjectCreated"
-  action        = "lambda:InvokeFunction"
-  function_name = aws_lambda_function.response["detect"].function_name
-  principal     = "events.amazonaws.com"
-  source_arn    = aws_cloudwatch_event_rule.object_created.arn
-}

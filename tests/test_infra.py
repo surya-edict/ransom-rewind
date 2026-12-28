@@ -117,17 +117,28 @@ def test_lambda_handlers_exist_in_package() -> None:
     assert "def rollback_handler(" in tasks
 
 
-def test_eventbridge_rule_targets_detection_lambda() -> None:
-    lam = _read_tf_files()["lambda.tf"]
-    target = _extract_block(lam, 'resource "aws_cloudwatch_event_target" "detect"')
+def test_eventbridge_rule_starts_the_state_machine() -> None:
+    files = _read_tf_files()
+    sfn = files["step_functions.tf"]
+    target = _extract_block(sfn, 'resource "aws_cloudwatch_event_target" "state_machine"')
     assert "rule      = aws_cloudwatch_event_rule.object_created.name" in target
-    assert 'arn       = aws_lambda_function.response["detect"].arn' in target
+    assert "arn       = aws_sfn_state_machine.response.arn" in target
+    assert "role_arn  = aws_iam_role.eventbridge.arn" in target
 
-    permission = _extract_block(lam, 'resource "aws_lambda_permission" "eventbridge_detect"')
-    assert 'principal     = "events.amazonaws.com"' in permission
-    assert 'action        = "lambda:InvokeFunction"' in permission
-    assert "source_arn    = aws_cloudwatch_event_rule.object_created.arn" in permission
-    assert 'aws_lambda_function.response["detect"].function_name' in permission
+    # Detection runs only inside the state machine, so the rule must not also
+    # invoke the detection Lambda directly.
+    lam = files["lambda.tf"]
+    assert "aws_cloudwatch_event_target" not in lam
+    assert "aws_lambda_permission" not in lam
+
+
+def test_eventbridge_role_can_only_start_the_state_machine() -> None:
+    policy = _policy("eventbridge")
+    assert 'actions   = ["states:StartExecution"]' in policy
+    assert "resources = [aws_sfn_state_machine.response.arn]" in policy
+    assume = _policy("events_assume")
+    assert '"events.amazonaws.com"' in assume
+    assert "aws:SourceAccount" in assume
 
 
 def test_state_machine_uses_asl_template_with_all_lambda_arns() -> None:

@@ -13,3 +13,12 @@ resource "aws_sfn_state_machine" "response" {
 
   depends_on = [aws_iam_role_policy.state_machine]
 }
+
+# EventBridge starts one execution of the state machine for each S3 upload.
+# Detection runs as the first state, so every object is scored exactly once.
+resource "aws_cloudwatch_event_target" "state_machine" {
+  rule      = aws_cloudwatch_event_rule.object_created.name
+  target_id = "state-machine"
+  arn       = aws_sfn_state_machine.response.arn
+  role_arn  = aws_iam_role.eventbridge.arn
+}

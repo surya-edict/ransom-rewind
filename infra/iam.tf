@@ -133,3 +133,39 @@ resource "aws_iam_role_policy" "state_machine" {
   role   = aws_iam_role.state_machine.id
   policy = data.aws_iam_policy_document.state_machine.json
 }
+
+data "aws_iam_policy_document" "events_assume" {
+  statement {
+    actions = ["sts:AssumeRole"]
+
+    principals {
+      type        = "Service"
+      identifiers = ["events.amazonaws.com"]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [data.aws_caller_identity.current.account_id]
+    }
+  }
+}
+
+resource "aws_iam_role" "eventbridge" {
+  name               = "${var.name_prefix}-eventbridge"
+  assume_role_policy = data.aws_iam_policy_document.events_assume.json
+}
+
+data "aws_iam_policy_document" "eventbridge" {
+  statement {
+    sid       = "StartResponseStateMachine"
+    actions   = ["states:StartExecution"]
+    resources = [aws_sfn_state_machine.response.arn]
+  }
+}
+
+resource "aws_iam_role_policy" "eventbridge" {
+  name   = "${var.name_prefix}-start-state-machine"
+  role   = aws_iam_role.eventbridge.id
+  policy = data.aws_iam_policy_document.eventbridge.json
+}
