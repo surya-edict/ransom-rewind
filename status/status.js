@@ -53,6 +53,7 @@ async function refresh() {
     }
     render(data);
   } catch (err) {
+    document.getElementById("details").hidden = true;
     setText("summary", "Could not load the latest run: " + err.message);
   }
 }
