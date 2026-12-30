@@ -1,4 +1,4 @@
-.PHONY: install test lint format clean
+.PHONY: install test lint format clean demo demo-clean
 
 install:
 	python -m pip install -e ".[dev]"
@@ -10,6 +10,12 @@ lint:
 	ruff check .
 	ruff format --check .
 	mypy
+
+demo:
+	python scripts/demo.py $(DEMO_ARGS)
+
+demo-clean:
+	python scripts/demo.py --cleanup
 
 format:
 	ruff check --fix .

@@ -24,6 +24,14 @@ aws --version
 tflocal --version
 ```
 
+## Run the full demo
+
+`make demo` starts its own clean LocalStack container and runs the whole
+pipeline. It sets the environment variables itself and leaves the container
+running afterwards. `make demo-clean` removes that container and its Lambda
+containers. See [Local demo](../README.md#local-demo) in the README for
+details. The steps below are for running the emulator by hand.
+
 ## Start LocalStack
 
 The image is pinned to version 4.14.0. Newer images published under the

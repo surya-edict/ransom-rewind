@@ -1,5 +1,4 @@
-# Lambda functions for detection, containment, and rollback, plus the
-# EventBridge target that sends S3 Object Created events to detection.
+# Lambda functions for detection, containment, and rollback.
 
 locals {
   lambda_functions = {

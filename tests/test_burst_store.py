@@ -6,6 +6,7 @@ import pytest
 from botocore.exceptions import ClientError
 from moto import mock_aws
 
+from ransom_rewind import burst_store
 from ransom_rewind.burst import BurstConfig, BurstDetector
 from ransom_rewind.burst_store import BurstStateConflict, DynamoBurstStore
 
@@ -262,6 +263,33 @@ def test_gives_up_after_max_attempts(ddb):
     interfere(ddb, 3, lambda: rival.record("alice", f"r{next(counter)}", at(1)))
     with pytest.raises(BurstStateConflict, match="3 times"):
         s.record("alice", "b", at(2))
+
+
+def test_backs_off_between_conflicts(ddb, monkeypatch):
+    delays = []
+    monkeypatch.setattr(burst_store.time, "sleep", delays.append)
+    rival = store(boto3.client("dynamodb", region_name="us-east-1"), threshold=100)
+    s = store(ddb, threshold=100)
+    s.record("alice", "a", at(0))
+    counter = iter(range(100))
+    # More conflicts than the previous limit of five attempts.
+    interfere(ddb, 8, lambda: rival.record("alice", f"r{next(counter)}", at(1)))
+
+    assert s.record("alice", "b", at(2)) is None
+    assert s.pending("alice") == 10
+    assert len(delays) == 8
+    assert all(0 < delay <= burst_store.RETRY_MAX_SECONDS for delay in delays)
+
+
+def test_no_backoff_after_last_attempt(ddb, monkeypatch):
+    delays = []
+    monkeypatch.setattr(burst_store.time, "sleep", delays.append)
+    rival = store(boto3.client("dynamodb", region_name="us-east-1"), threshold=100)
+    s = store(ddb, threshold=100, max_attempts=1)
+    interfere(ddb, 1, lambda: rival.record("alice", "r", at(1)))
+    with pytest.raises(BurstStateConflict):
+        s.record("alice", "b", at(2))
+    assert delays == []
 
 
 def test_other_errors_are_raised(ddb):

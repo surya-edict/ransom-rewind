@@ -35,6 +35,8 @@ item limit even with the longest S3 keys.
 from __future__ import annotations
 
 import math
+import random
+import time
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
@@ -44,7 +46,9 @@ from botocore.exceptions import ClientError
 from ransom_rewind.burst import Burst, BurstConfig, PrincipalWindow, require_aware
 
 DEFAULT_TTL_MARGIN = timedelta(hours=1)
-DEFAULT_MAX_ATTEMPTS = 5
+DEFAULT_MAX_ATTEMPTS = 20
+RETRY_BASE_SECONDS = 0.01
+RETRY_MAX_SECONDS = 0.5
 
 
 class DynamoDBClient(Protocol):
@@ -102,7 +106,7 @@ class DynamoBurstStore:
         Raises ``BurstStateConflict`` if the item changed under every attempt.
         """
         require_aware(at)
-        for _ in range(self.max_attempts):
+        for attempt in range(self.max_attempts):
             state, version = self._load(principal)
             before = (dict(state.writes), state.clock)
             burst = state.record(principal, key, at, self.config)
@@ -111,6 +115,10 @@ class DynamoBurstStore:
                 return None
             if self._save(principal, state, version):
                 return burst
+            if attempt + 1 < self.max_attempts:
+                # Spread out concurrent writers instead of letting them collide again.
+                ceiling = min(RETRY_MAX_SECONDS, RETRY_BASE_SECONDS * (2 ** min(attempt, 10)))
+                time.sleep(random.uniform(ceiling / 2, ceiling))
         raise BurstStateConflict(
             f"burst state for {principal!r} changed {self.max_attempts} times in a row"
         )

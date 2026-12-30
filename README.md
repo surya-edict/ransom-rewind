@@ -151,8 +151,9 @@ applies the same rule with the counts kept in a DynamoDB table:
   `expires_at` attribute.
 - Each call reads the item with a consistent read, applies the rule and writes
   the item back only if the version has not changed since the read. If another
-  call got there first, it reads again and retries, up to five times, then
-  raises `BurstStateConflict` so that Lambda retries the event. No write is
+  call got there first, it waits for a short random time that grows with each
+  conflict, then reads again and retries, up to 20 times, and raises
+  `BurstStateConflict` if every attempt fails. No write is
   lost, and a burst is returned to exactly one caller.
 - `expires_at` is the end of the window plus one hour and is meant as the
   table's TTL attribute, so DynamoDB removes the items of principals that went
@@ -404,6 +405,10 @@ incident response workflow in Amazon States Language:
 - `CheckRollbackOutcome` ends at `ResponseComplete` when `failed_count` is
   zero (or absent), and fails at `PartialResponse` (`PartialRollback`) when
   one or more keys fail to roll back.
+
+`DetectObject` also retries `BurstStateConflict` up to three times, with
+full jitter starting at one second. That error means the suspicious write
+was not recorded, so retrying it does not count the write twice.
 
 Each Lambda task retries transient service errors
 (`Lambda.ServiceException`, `Lambda.AWSLambdaException`,
@@ -671,6 +676,55 @@ DynamoDB reserved word, directly in its key condition. moto accepted it, but
 LocalStack rejected the query, so the condition now uses an expression
 attribute name.
 
+## Local demo
+
+The demo runs on LocalStack 4.14.0 and needs no AWS account. The Terraform
+configuration is plain AWS, so the same Terraform deploys to a real AWS
+account with `terraform`. Install the requirements from
+[docs/local-setup.md](docs/local-setup.md), activate a virtual environment
+with the development dependencies, and run:
+
+```bash
+make demo
+```
+
+[`scripts/demo.py`](scripts/demo.py) starts a new LocalStack container named
+`ransom-rewind-demo`, applies the Terraform configuration, uploads ten text,
+CSV and PDF files plus one control file, and runs the simulator on the ten
+files. It follows the Step Functions executions that EventBridge starts,
+checks the Deny statement in the bucket policy, and compares the SHA-256 hash
+of every restored file with the original. Finally it invokes the verification
+Lambda and checks that the status page returns the recorded run.
+
+Each stage prints its duration, followed by a summary. Detection, containment
+and rollback durations come from the state machine's execution history; the
+others are measured by the script. If a stage fails or times out, the command
+exits with a non-zero status. All timings come from LocalStack.
+
+The demo always uses LocalStack, regardless of any AWS credentials or
+endpoints in the shell. Terraform runs in a temporary copy of the
+configuration, so the state in `infra/` is left alone. Downloaded providers
+are kept in `infra/.build/demo-providers/` for later runs.
+
+Each run removes the previous demo container and its Lambda containers to
+start clean. Other containers are not removed. If port 4566 is already in use,
+choose another one. If Docker requires passwordless `sudo`, the script uses it.
+
+```bash
+make demo DEMO_ARGS="--port 4567"
+```
+
+The container keeps running when the demo finishes. The script prints the
+command that starts the status page at `http://127.0.0.1:8080/`. Remove the
+demo containers with:
+
+```bash
+make demo-clean
+```
+
+Options for the script include `--timeout`, the seconds to wait for each
+asynchronous step (default 180).
+
 ## Status
 
 | Part | Status |
@@ -695,14 +749,17 @@ attribute name.
 | Restore verifier (random sample to scratch bucket, SHA-256 check), with tests | Done |
 | Nightly restore check with RTO and RPO in DynamoDB, scheduled in Terraform, with tests | Done |
 | Status page reading the latest verification run, with tests | Done |
-| Local demo and screenshots | Planned |
+| Local demo (`make demo`) | Done |
+| Screenshots of the local demo | Planned |
 
 The day-by-day plan is in [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Running the tests
 
 You need Python 3.11 or newer. The tests do not need Docker, LocalStack or an
-AWS account.
+AWS account. Tests ignore AWS endpoint
+variables set in the shell so that they do not write to a running LocalStack
+instance.
 
 ```bash
 git clone https://github.com/surya-edict/ransom-rewind.git

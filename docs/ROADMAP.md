@@ -4,7 +4,7 @@ One small step per day, about three weeks in total. Each step should leave the
 repository with passing tests and a passing lint check. Tick the box when the
 step is merged to `main`.
 
-Status: Day 20 done. EventBridge now starts the state machine directly.
+Status: Day 21 done. `make demo` runs the full pipeline on a clean LocalStack.
 
 ## Where things run
 
@@ -91,7 +91,7 @@ Things to keep in mind because of the emulator:
 - [x] **Day 20.** Status page in `status/`. Plain HTML and a little JavaScript
   that shows the last verified restore, its duration, and the sample size.
   Serve it locally and read its data from LocalStack.
-- [ ] **Day 21.** Full local run. Add `make demo`, which starts from a clean
+- [x] **Day 21.** Full local run. Add `make demo`, which starts from a clean
   LocalStack, applies Terraform, uploads sample files, runs the simulator, and
   prints each stage with timings. Fix whatever breaks.
 - [ ] **Day 22.** Capture the demo from LocalStack: terminal output of the run,

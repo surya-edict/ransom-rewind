@@ -287,3 +287,10 @@ def test_every_task_error_catch_leads_to_a_fail_state() -> None:
         for rule in task["Catch"]:
             target = states[rule["Next"]]
             assert target["Type"] == "Fail", f"{name} Catch target {rule['Next']} must be Fail"
+
+
+def test_detection_retries_burst_state_conflicts() -> None:
+    retries = _load_asl()["States"]["DetectObject"]["Retry"]
+    matching = [rule for rule in retries if "BurstStateConflict" in rule["ErrorEquals"]]
+    assert len(matching) == 1
+    assert matching[0]["JitterStrategy"] == "FULL"
