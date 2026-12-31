@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="786" height="1132" viewBox="0 0 786 1132" role="img">
+<title>Ransom-Rewind on LocalStack: demo run</title>
+<rect width="786" height="1132" rx="6" fill="#161b22"/>
+<path d="M0 44 H786" stroke="#3d444d"/>
+<text x="24" y="28" fill="#f0f3f6" font-family="DejaVu Sans, sans-serif" font-size="15" font-weight="bold">Ransom-Rewind on LocalStack: demo run</text>
+<g font-family="DejaVu Sans Mono, monospace" font-size="15" xml:space="preserve">
+<text x="24" y="70" fill="#79c0ff"><tspan x="24">$</tspan><tspan x="42">make</tspan><tspan x="87">demo</tspan><tspan x="132">DEMO_ARGS="--port</tspan><tspan x="294">4567"</tspan></text>
+<text x="24" y="92" fill="#e6edf3"><tspan x="24">python</tspan><tspan x="87">scripts/demo.py</tspan><tspan x="231">--port</tspan><tspan x="294">4567</tspan></text>
+<text x="24" y="114" fill="#e6edf3"><tspan x="24">Ransom-Rewind</tspan><tspan x="150">demo</tspan><tspan x="195">on</tspan><tspan x="222">LocalStack.</tspan><tspan x="330">Timings</tspan><tspan x="402">are</tspan><tspan x="438">from</tspan><tspan x="483">the</tspan><tspan x="519">local</tspan><tspan x="573">emulator.</tspan></text>
+<text x="24" y="136" fill="#e6edf3"><tspan x="24">[start]</tspan><tspan x="96">Start</tspan><tspan x="150">clean</tspan><tspan x="204">LocalStack</tspan></text>
+<text x="24" y="158" fill="#e6edf3"><tspan x="96">localstack/localstack:4.14.0</tspan><tspan x="357">at</tspan><tspan x="384">http://localhost:4567</tspan></text>
+<text x="24" y="180" fill="#7ee787"><tspan x="24">[done]</tspan><tspan x="96">Start</tspan><tspan x="150">clean</tspan><tspan x="204">LocalStack</tspan><tspan x="303">(5.32</tspan><tspan x="357">s)</tspan></text>
+<text x="24" y="202" fill="#e6edf3"><tspan x="24">[start]</tspan><tspan x="96">Apply</tspan><tspan x="150">Terraform</tspan></text>
+<text x="24" y="224" fill="#e6edf3"><tspan x="96">deployed</tspan><tspan x="177">ransom-rewind-test;</tspan><tspan x="357">EventBridge</tspan><tspan x="465">starts</tspan><tspan x="528">the</tspan><tspan x="564">state</tspan><tspan x="618">machine</tspan><tspan x="690">directly</tspan></text>
+<text x="24" y="246" fill="#7ee787"><tspan x="24">[done]</tspan><tspan x="96">Apply</tspan><tspan x="150">Terraform</tspan><tspan x="240">(37.14</tspan><tspan x="303">s)</tspan></text>
+<text x="24" y="268" fill="#e6edf3"><tspan x="24">[start]</tspan><tspan x="96">Upload</tspan><tspan x="159">sample</tspan><tspan x="222">files</tspan></text>
+<text x="24" y="290" fill="#e6edf3"><tspan x="96">uploaded</tspan><tspan x="177">11</tspan><tspan x="204">files</tspan><tspan x="258">to</tspan><tspan x="285">ransom-rewind-test</tspan></text>
+<text x="24" y="312" fill="#e6edf3"><tspan x="96">11</tspan><tspan x="123">files</tspan><tspan x="177">scored</tspan><tspan x="240">as</tspan><tspan x="267">clean,</tspan><tspan x="330">with</tspan><tspan x="375">no</tspan><tspan x="402">incident</tspan></text>
+<text x="24" y="334" fill="#7ee787"><tspan x="24">[done]</tspan><tspan x="96">Upload</tspan><tspan x="159">sample</tspan><tspan x="222">files</tspan><tspan x="276">(3.04</tspan><tspan x="330">s)</tspan></text>
+<text x="24" y="356" fill="#e6edf3"><tspan x="24">[start]</tspan><tspan x="96">Simulate</tspan><tspan x="177">ransomware</tspan><tspan x="276">writes</tspan></text>
+<text x="24" y="378" fill="#e6edf3"><tspan x="96">overwrote</tspan><tspan x="186">10</tspan><tspan x="213">files</tspan><tspan x="267">with</tspan><tspan x="312">random</tspan><tspan x="375">bytes</tspan></text>
+<text x="24" y="400" fill="#7ee787"><tspan x="24">[done]</tspan><tspan x="96">Simulate</tspan><tspan x="177">ransomware</tspan><tspan x="276">writes</tspan><tspan x="339">(0.57</tspan><tspan x="393">s)</tspan></text>
+<text x="24" y="422" fill="#e6edf3"><tspan x="24">[start]</tspan><tspan x="96">Detect</tspan><tspan x="159">incident</tspan></text>
+<text x="24" y="444" fill="#e6edf3"><tspan x="96">10</tspan><tspan x="123">suspicious</tspan><tspan x="222">files;</tspan><tspan x="285">incident</tspan><tspan x="366">for</tspan><tspan x="402">principal</tspan><tspan x="492">074255357339</tspan></text>
+<text x="24" y="466" fill="#7ee787"><tspan x="24">[done]</tspan><tspan x="96">Detect</tspan><tspan x="159">incident</tspan><tspan x="240">(1.33</tspan><tspan x="294">s)</tspan></text>
+<text x="24" y="488" fill="#e6edf3"><tspan x="24">[start]</tspan><tspan x="96">Contain</tspan><tspan x="168">writer</tspan></text>
+<text x="24" y="510" fill="#e6edf3"><tspan x="96">bucket</tspan><tspan x="159">policy:</tspan></text>
+<text x="24" y="532" fill="#e6edf3"><tspan x="24">[...]</tspan></text>
+<text x="24" y="554" fill="#e6edf3"><tspan x="96">Synthetic</tspan><tspan x="186">writer</tspan><tspan x="249">role;</tspan><tspan x="303">LocalStack</tspan><tspan x="402">records</tspan><tspan x="474">but</tspan><tspan x="510">does</tspan><tspan x="555">not</tspan><tspan x="591">enforce</tspan><tspan x="663">Deny</tspan></text>
+<text x="24" y="576" fill="#7ee787"><tspan x="24">[done]</tspan><tspan x="96">Contain</tspan><tspan x="168">writer</tspan><tspan x="231">(0.66</tspan><tspan x="285">s)</tspan></text>
+<text x="24" y="598" fill="#e6edf3"><tspan x="24">[start]</tspan><tspan x="96">Roll</tspan><tspan x="141">back</tspan><tspan x="186">objects</tspan></text>
+<text x="24" y="620" fill="#e6edf3"><tspan x="96">restored</tspan><tspan x="177">10</tspan><tspan x="204">files</tspan></text>
+<text x="24" y="642" fill="#7ee787"><tspan x="24">[done]</tspan><tspan x="96">Roll</tspan><tspan x="141">back</tspan><tspan x="186">objects</tspan><tspan x="258">(1.76</tspan><tspan x="312">s)</tspan></text>
+<text x="24" y="664" fill="#e6edf3"><tspan x="24">[start]</tspan><tspan x="96">Check</tspan><tspan x="150">restored</tspan><tspan x="231">files</tspan></text>
+<text x="24" y="686" fill="#e6edf3"><tspan x="24">[...]</tspan></text>
+<text x="24" y="708" fill="#7ee787"><tspan x="24">[done]</tspan><tspan x="96">Check</tspan><tspan x="150">restored</tspan><tspan x="231">files</tspan><tspan x="285">(0.10</tspan><tspan x="339">s)</tspan></text>
+<text x="24" y="730" fill="#e6edf3"><tspan x="24">[start]</tspan><tspan x="96">Verify</tspan><tspan x="159">restore</tspan><tspan x="231">and</tspan><tspan x="267">check</tspan><tspan x="321">status</tspan><tspan x="384">page</tspan></text>
+<text x="24" y="752" fill="#e6edf3"><tspan x="96">verified</tspan><tspan x="177">10</tspan><tspan x="204">of</tspan><tspan x="231">10</tspan><tspan x="258">sampled</tspan><tspan x="330">objects;</tspan><tspan x="411">RTO</tspan><tspan x="447">0.173</tspan><tspan x="501">s,</tspan><tspan x="528">RPO</tspan><tspan x="564">1.221</tspan><tspan x="618">s</tspan></text>
+<text x="24" y="774" fill="#e6edf3"><tspan x="96">status</tspan><tspan x="159">page</tspan><tspan x="204">returned</tspan><tspan x="285">the</tspan><tspan x="321">same</tspan><tspan x="366">verification</tspan><tspan x="483">record</tspan></text>
+<text x="24" y="796" fill="#7ee787"><tspan x="24">[done]</tspan><tspan x="96">Verify</tspan><tspan x="159">restore</tspan><tspan x="231">and</tspan><tspan x="267">check</tspan><tspan x="321">status</tspan><tspan x="384">page</tspan><tspan x="429">(1.31</tspan><tspan x="483">s)</tspan></text>
+<text x="24" y="840" fill="#e6edf3"><tspan x="24">Stage</tspan><tspan x="78">timings</tspan><tspan x="150">(LocalStack)</tspan></text>
+<text x="24" y="862" fill="#e6edf3"><tspan x="42">Start</tspan><tspan x="96">clean</tspan><tspan x="150">LocalStack</tspan><tspan x="411">5.32</tspan><tspan x="456">s</tspan></text>
+<text x="24" y="884" fill="#e6edf3"><tspan x="42">Apply</tspan><tspan x="96">Terraform</tspan><tspan x="402">37.14</tspan><tspan x="456">s</tspan></text>
+<text x="24" y="906" fill="#e6edf3"><tspan x="42">Upload</tspan><tspan x="105">sample</tspan><tspan x="168">files</tspan><tspan x="411">3.04</tspan><tspan x="456">s</tspan></text>
+<text x="24" y="928" fill="#e6edf3"><tspan x="42">Simulate</tspan><tspan x="123">ransomware</tspan><tspan x="222">writes</tspan><tspan x="411">0.57</tspan><tspan x="456">s</tspan></text>
+<text x="24" y="950" fill="#e6edf3"><tspan x="42">Detect</tspan><tspan x="105">incident</tspan><tspan x="411">1.33</tspan><tspan x="456">s</tspan></text>
+<text x="24" y="972" fill="#e6edf3"><tspan x="42">Contain</tspan><tspan x="114">writer</tspan><tspan x="411">0.66</tspan><tspan x="456">s</tspan></text>
+<text x="24" y="994" fill="#e6edf3"><tspan x="42">Roll</tspan><tspan x="87">back</tspan><tspan x="132">objects</tspan><tspan x="411">1.76</tspan><tspan x="456">s</tspan></text>
+<text x="24" y="1016" fill="#e6edf3"><tspan x="42">Check</tspan><tspan x="96">restored</tspan><tspan x="177">files</tspan><tspan x="411">0.10</tspan><tspan x="456">s</tspan></text>
+<text x="24" y="1038" fill="#e6edf3"><tspan x="42">Verify</tspan><tspan x="105">restore</tspan><tspan x="177">and</tspan><tspan x="213">check</tspan><tspan x="267">status</tspan><tspan x="330">page</tspan><tspan x="411">1.31</tspan><tspan x="456">s</tspan></text>
+<text x="24" y="1060" fill="#e6edf3"><tspan x="42">Total</tspan><tspan x="402">51.12</tspan><tspan x="456">s</tspan></text>
+<text x="24" y="1104" fill="#7ee787"><tspan x="24">Demo</tspan><tspan x="69">passed.</tspan><tspan x="141">LocalStack</tspan><tspan x="240">is</tspan><tspan x="267">still</tspan><tspan x="321">running</tspan><tspan x="393">in</tspan><tspan x="420">the</tspan><tspan x="456">ransom-rewind-demo</tspan><tspan x="627">container.</tspan></text>
+</g>
+</svg>

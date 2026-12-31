@@ -1,4 +1,4 @@
-.PHONY: install test lint format clean demo demo-clean
+.PHONY: install test lint format clean demo demo-clean demo-capture
 
 install:
 	python -m pip install -e ".[dev]"
@@ -13,6 +13,9 @@ lint:
 
 demo:
 	python scripts/demo.py $(DEMO_ARGS)
+
+demo-capture:
+	python scripts/capture_demo.py $(CAPTURE_ARGS)
 
 demo-clean:
 	python scripts/demo.py --cleanup

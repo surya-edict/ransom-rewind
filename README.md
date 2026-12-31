@@ -748,6 +748,41 @@ make demo-clean
 Options for the script include `--timeout`, the seconds to wait for each
 asynchronous step (default 180).
 
+## Demo captures
+
+All four images below were captured from the same `make demo` run on
+LocalStack 4.14.0. Timings are from the emulator. LocalStack stores the Deny
+statement but does not enforce it.
+
+![Demo terminal output on LocalStack](docs/images/demo-run.svg)
+
+*LocalStack: terminal output of the demo, with policy and hash details omitted where marked `[...]`.*
+
+![Containment bucket policy on LocalStack](docs/images/demo-policy.svg)
+
+*LocalStack: bucket policy containing the Deny statement added by containment.*
+
+![Restored files on LocalStack](docs/images/demo-restored.svg)
+
+*LocalStack: restored objects, the versions of one file, and matching SHA-256 hashes of its original and restored content.*
+
+![Restore status page on LocalStack](docs/images/demo-status.svg)
+
+*LocalStack: status page in a browser, showing the verification record read from DynamoDB.*
+
+To take a new set of captures, install the AWS CLI, `jq`, and a Chromium-based
+browser, then run:
+
+```bash
+make demo-capture
+```
+
+This runs a new demo and saves the text and images to `demo-capture/`.
+Options passed through `CAPTURE_ARGS` include `--port 4567` and
+`--browser /path/to/browser`. To capture a demo that has already finished and
+still has its LocalStack container running, pass `--demo-log` with the output
+saved from that run.
+
 ## Status
 
 | Part | Status |
@@ -773,7 +808,7 @@ asynchronous step (default 180).
 | Nightly restore check with RTO and RPO in DynamoDB, scheduled in Terraform, with tests | Done |
 | Status page reading the latest verification run, with tests | Done |
 | Local demo (`make demo`) | Done |
-| Screenshots of the local demo | Planned |
+| Screenshots of the local demo | Done |
 
 The day-by-day plan is in [docs/ROADMAP.md](docs/ROADMAP.md).
 

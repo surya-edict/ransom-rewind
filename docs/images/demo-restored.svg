@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="858" height="802" viewBox="0 0 858 802" role="img">
+<title>Ransom-Rewind on LocalStack: restored files</title>
+<rect width="858" height="802" rx="6" fill="#161b22"/>
+<path d="M0 44 H858" stroke="#3d444d"/>
+<text x="24" y="28" fill="#f0f3f6" font-family="DejaVu Sans, sans-serif" font-size="15" font-weight="bold">Ransom-Rewind on LocalStack: restored files</text>
+<g font-family="DejaVu Sans Mono, monospace" font-size="15" xml:space="preserve">
+<text x="24" y="70" fill="#79c0ff"><tspan x="24">$</tspan><tspan x="42">aws</tspan><tspan x="78">s3</tspan><tspan x="105">ls</tspan><tspan x="132">s3://ransom-rewind-test</tspan><tspan x="348">--recursive</tspan></text>
+<text x="24" y="92" fill="#e6edf3"><tspan x="24">2026-12-31</tspan><tspan x="123">20:13:01</tspan><tspan x="267">860</tspan><tspan x="303">control/untouched.txt</tspan></text>
+<text x="24" y="114" fill="#e6edf3"><tspan x="24">2026-12-31</tspan><tspan x="123">20:13:07</tspan><tspan x="267">900</tspan><tspan x="303">docs/accounts-01.csv</tspan></text>
+<text x="24" y="136" fill="#e6edf3"><tspan x="24">2026-12-31</tspan><tspan x="123">20:13:07</tspan><tspan x="267">900</tspan><tspan x="303">docs/accounts-04.csv</tspan></text>
+<text x="24" y="158" fill="#e6edf3"><tspan x="24">2026-12-31</tspan><tspan x="123">20:13:07</tspan><tspan x="267">900</tspan><tspan x="303">docs/accounts-07.csv</tspan></text>
+<text x="24" y="180" fill="#e6edf3"><tspan x="24">2026-12-31</tspan><tspan x="123">20:13:07</tspan><tspan x="267">800</tspan><tspan x="303">docs/invoice-02.pdf</tspan></text>
+<text x="24" y="202" fill="#e6edf3"><tspan x="24">2026-12-31</tspan><tspan x="123">20:13:07</tspan><tspan x="267">800</tspan><tspan x="303">docs/invoice-05.pdf</tspan></text>
+<text x="24" y="224" fill="#e6edf3"><tspan x="24">2026-12-31</tspan><tspan x="123">20:13:07</tspan><tspan x="267">800</tspan><tspan x="303">docs/invoice-08.pdf</tspan></text>
+<text x="24" y="246" fill="#e6edf3"><tspan x="24">2026-12-31</tspan><tspan x="123">20:13:07</tspan><tspan x="258">1280</tspan><tspan x="303">docs/report-00.txt</tspan></text>
+<text x="24" y="268" fill="#e6edf3"><tspan x="24">2026-12-31</tspan><tspan x="123">20:13:07</tspan><tspan x="258">1280</tspan><tspan x="303">docs/report-03.txt</tspan></text>
+<text x="24" y="290" fill="#e6edf3"><tspan x="24">2026-12-31</tspan><tspan x="123">20:13:08</tspan><tspan x="258">1280</tspan><tspan x="303">docs/report-06.txt</tspan></text>
+<text x="24" y="312" fill="#e6edf3"><tspan x="24">2026-12-31</tspan><tspan x="123">20:13:08</tspan><tspan x="258">1280</tspan><tspan x="303">docs/report-09.txt</tspan></text>
+<text x="24" y="356" fill="#79c0ff"><tspan x="24">$</tspan><tspan x="42">aws</tspan><tspan x="78">s3api</tspan><tspan x="132">list-object-versions</tspan><tspan x="321">--bucket</tspan><tspan x="402">ransom-rewind-test</tspan><tspan x="573">--prefix</tspan><tspan x="654">docs/report-00.txt</tspan><tspan x="825">\</tspan></text>
+<text x="24" y="378" fill="#79c0ff"><tspan x="24">&gt;</tspan><tspan x="60">--query</tspan><tspan x="132">'Versions[].{Latest:IsLatest,Bytes:Size,VersionId:VersionId}'</tspan><tspan x="690">--output</tspan><tspan x="771">table</tspan></text>
+<text x="24" y="400" fill="#e6edf3"><tspan x="24">---------------------------------------------------------</tspan></text>
+<text x="24" y="422" fill="#e6edf3"><tspan x="24">|</tspan><tspan x="195">ListObjectVersions</tspan><tspan x="528">|</tspan></text>
+<text x="24" y="444" fill="#e6edf3"><tspan x="24">+-------+---------+-------------------------------------+</tspan></text>
+<text x="24" y="466" fill="#e6edf3"><tspan x="24">|</tspan><tspan x="42">Bytes</tspan><tspan x="96">|</tspan><tspan x="114">Latest</tspan><tspan x="186">|</tspan><tspan x="321">VersionId</tspan><tspan x="528">|</tspan></text>
+<text x="24" y="488" fill="#e6edf3"><tspan x="24">+-------+---------+-------------------------------------+</tspan></text>
+<text x="24" y="510" fill="#e6edf3"><tspan x="24">|</tspan><tspan x="51">1280</tspan><tspan x="96">|</tspan><tspan x="123">True</tspan><tspan x="186">|</tspan><tspan x="213">AaLMjeaUED6d7lpIowNSO5C0jZpFYb22</tspan><tspan x="528">|</tspan></text>
+<text x="24" y="532" fill="#e6edf3"><tspan x="24">|</tspan><tspan x="51">4096</tspan><tspan x="96">|</tspan><tspan x="123">False</tspan><tspan x="186">|</tspan><tspan x="213">AaLMjeaKLdDh91qV_tCQ0NiAENVRGV.2</tspan><tspan x="528">|</tspan></text>
+<text x="24" y="554" fill="#e6edf3"><tspan x="24">|</tspan><tspan x="51">1280</tspan><tspan x="96">|</tspan><tspan x="123">False</tspan><tspan x="186">|</tspan><tspan x="213">AaLMjeZ5HkHjf2rG9FtS20zR8_.vQrAD</tspan><tspan x="528">|</tspan></text>
+<text x="24" y="576" fill="#e6edf3"><tspan x="24">+-------+---------+-------------------------------------+</tspan></text>
+<text x="24" y="620" fill="#79c0ff"><tspan x="24">$</tspan><tspan x="42">aws</tspan><tspan x="78">s3api</tspan><tspan x="132">get-object</tspan><tspan x="231">--bucket</tspan><tspan x="312">ransom-rewind-test</tspan><tspan x="483">--key</tspan><tspan x="537">docs/report-00.txt</tspan><tspan x="708">\</tspan></text>
+<text x="24" y="642" fill="#79c0ff"><tspan x="24">&gt;</tspan><tspan x="60">--version-id</tspan><tspan x="177">AaLMjeZ5HkHjf2rG9FtS20zR8_.vQrAD</tspan><tspan x="474">original.txt</tspan><tspan x="591">&gt;</tspan><tspan x="609">/dev/null</tspan></text>
+<text x="24" y="664" fill="#79c0ff"><tspan x="24">$</tspan><tspan x="42">aws</tspan><tspan x="78">s3</tspan><tspan x="105">cp</tspan><tspan x="132">s3://ransom-rewind-test/docs/report-00.txt</tspan><tspan x="519">restored.txt</tspan><tspan x="636">--only-show-errors</tspan></text>
+<text x="24" y="686" fill="#79c0ff"><tspan x="24">$</tspan><tspan x="42">head</tspan><tspan x="87">-n</tspan><tspan x="114">1</tspan><tspan x="132">restored.txt</tspan></text>
+<text x="24" y="708" fill="#e6edf3"><tspan x="24">Quarterly</tspan><tspan x="114">report</tspan><tspan x="177">0.</tspan><tspan x="204">Revenue</tspan><tspan x="276">increased</tspan><tspan x="366">and</tspan><tspan x="402">expenses</tspan><tspan x="483">stayed</tspan><tspan x="546">flat.</tspan></text>
+<text x="24" y="730" fill="#79c0ff"><tspan x="24">$</tspan><tspan x="42">sha256sum</tspan><tspan x="132">original.txt</tspan><tspan x="249">restored.txt</tspan></text>
+<text x="24" y="752" fill="#e6edf3"><tspan x="24">c968494a9fb5dc7176cb79c66f98b0975823952f092850a2c4008637042a4d86</tspan><tspan x="618">original.txt</tspan></text>
+<text x="24" y="774" fill="#e6edf3"><tspan x="24">c968494a9fb5dc7176cb79c66f98b0975823952f092850a2c4008637042a4d86</tspan><tspan x="618">restored.txt</tspan></text>
+</g>
+</svg>

@@ -4,7 +4,7 @@ One small step per day, about three weeks in total. Each step should leave the
 repository with passing tests and a passing lint check. Tick the box when the
 step is merged to `main`.
 
-Status: Day 21 done. `make demo` runs the full pipeline on a clean LocalStack.
+Status: Day 22 done. The README shows captures of the demo run on LocalStack.
 
 ## Where things run
 
@@ -94,7 +94,7 @@ Things to keep in mind because of the emulator:
 - [x] **Day 21.** Full local run. Add `make demo`, which starts from a clean
   LocalStack, applies Terraform, uploads sample files, runs the simulator, and
   prints each stage with timings. Fix whatever breaks.
-- [ ] **Day 22.** Capture the demo from LocalStack: terminal output of the run,
+- [x] **Day 22.** Capture the demo from LocalStack: terminal output of the run,
   the policy statement added by containment, the restored files, and the status
   page in a browser. Real captures only, labelled as LocalStack.
 - [ ] **Day 23.** README update with the real screenshots, an architecture
