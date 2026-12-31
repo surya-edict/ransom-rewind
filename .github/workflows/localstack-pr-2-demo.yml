@@ -1,0 +1,41 @@
+name: LocalStack PR 2 isolated demo
+
+on:
+  push:
+    branches: [ci/localstack-pr-2]
+    paths:
+      - '.github/workflows/localstack-pr-2-demo.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  localstack-demo:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_EC2_METADATA_DISABLED: 'true'
+      AWS_DEFAULT_REGION: us-east-1
+      AWS_ENDPOINT_URL: http://localhost:4566
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: '1.17.3'
+          terraform_wrapper: false
+      - name: Install demo dependencies
+        run: python -m pip install -e '.[dev]' terraform-local
+      - name: Verify Docker
+        run: docker info
+      - name: Run full isolated LocalStack demo
+        run: make demo DEMO_ARGS="--timeout 300"
+      - name: Clean up isolated demo containers
+        if: always()
+        run: make demo-clean
