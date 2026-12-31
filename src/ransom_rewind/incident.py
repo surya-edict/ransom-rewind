@@ -20,7 +20,8 @@ running the response twice.
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
+import json
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -36,6 +37,7 @@ class ObjectRef:
 
     bucket: str
     key: str
+    version_id: str | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         if not self.bucket or "/" in self.bucket:
@@ -68,6 +70,10 @@ def incident_id(principal: str, started_at: datetime, objects: tuple[ObjectRef, 
     for ref in sorted(objects):
         digest.update(b"\n")
         digest.update(str(ref).encode())
+    versions = [(str(ref), ref.version_id) for ref in sorted(objects) if ref.version_id is not None]
+    if versions:
+        digest.update(b"\0")
+        digest.update(json.dumps(versions, ensure_ascii=True).encode())
     return INCIDENT_ID_PREFIX + digest.hexdigest()[:_ID_HEX_LENGTH]
 
 
@@ -105,7 +111,14 @@ class Incident:
             "region": self.region,
             "buckets": list(self.buckets),
             "object_count": len(self.objects),
-            "objects": [{"bucket": ref.bucket, "key": ref.key} for ref in self.objects],
+            "objects": [
+                {
+                    "bucket": ref.bucket,
+                    "key": ref.key,
+                    **({"version_id": ref.version_id} if ref.version_id is not None else {}),
+                }
+                for ref in self.objects
+            ],
             "started_at": _utc_text(self.started_at),
             "last_write_at": _utc_text(self.last_write_at),
             "trigger_event_id": self.trigger_event_id,
@@ -116,7 +129,10 @@ def incident_from_burst(
     burst: Burst, *, account: str, region: str, trigger_event_id: str
 ) -> Incident:
     """Build an incident from a burst whose keys are ``bucket/key`` references."""
-    objects = tuple(ObjectRef.parse(ref) for ref in burst.keys)
+    versions = dict(burst.versions)
+    objects = tuple(
+        replace(ObjectRef.parse(ref), version_id=versions.get(ref)) for ref in burst.keys
+    )
     return Incident(
         incident_id=incident_id(burst.principal, burst.first_seen, objects),
         principal=burst.principal,

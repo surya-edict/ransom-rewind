@@ -1,23 +1,8 @@
-"""Record the RTO and RPO of each restore verification run in DynamoDB.
+"""Record sample restore verification results in DynamoDB.
 
-``verifier.verify_restore`` restores a random sample of
-objects into a scratch bucket and compares SHA-256 hashes. This module turns
-the resulting ``VerificationReport`` into one DynamoDB item with the recovery
-time (RTO) and recovery point (RPO) measured by that run, and provides the
-Lambda entry point that the nightly EventBridge schedule invokes.
-
-Metrics
--------
-
-* **RTO** is the wall-clock time of the whole verification run, in seconds:
-  listing the bucket, sampling, restoring every sampled object into the
-  scratch bucket, reading it back, and comparing hashes. It is the time it
-  takes to recover the sample, so it stands in for the recovery time of the
-  bucket.
-* **RPO** is the age, at the start of the run, of the newest object version
-  that was restored and verified, in seconds. It answers "how recent is the
-  data we just proved we can recover". When no sampled object verified, the
-  RPO is unknown and stored as absent.
+The elapsed verification run duration and newest verified sample age are
+observations from the sample, not production RTO or RPO objectives. The
+legacy rto_seconds and rpo_seconds field names remain for compatibility.
 
 Table layout
 ------------
@@ -93,6 +78,16 @@ class VerificationRecord:
     newest_verified_at: datetime | None
     oldest_verified_at: datetime | None
 
+    @property
+    def sample_duration_seconds(self) -> float:
+        """Elapsed sample verification time, not a production RTO."""
+        return self.rto_seconds
+
+    @property
+    def newest_verified_sample_age_seconds(self) -> float | None:
+        """Age of the newest verified sample, not a production RPO."""
+        return self.rpo_seconds
+
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-ready dict representation of the record."""
         return {
@@ -104,6 +99,8 @@ class VerificationRecord:
             "finished_at": _to_utc_text(self.finished_at),
             "rto_seconds": self.rto_seconds,
             "rpo_seconds": self.rpo_seconds,
+            "sample_duration_seconds": self.sample_duration_seconds,
+            "newest_verified_sample_age_seconds": self.newest_verified_sample_age_seconds,
             "total_objects": self.total_objects,
             "sample_size": self.sample_size,
             "verified_count": self.verified_count,
@@ -137,21 +134,16 @@ def run_sort_key(started_at: datetime, run_id: str) -> str:
 
 
 def recovery_time_seconds(report: VerificationReport) -> float:
-    """RTO: how long the verification run took, in seconds."""
-    return max(0.0, report.duration_seconds)
+    """Legacy metric name: elapsed sample verification time in seconds."""
+    return report.sample_duration_seconds
 
 
 def recovery_point_seconds(report: VerificationReport) -> float | None:
-    """RPO: age of the newest verified version at the start of the run, in seconds.
+    """Legacy metric name: age of the newest verified version at the start of the run, in seconds.
 
     Returns ``None`` when no sampled object was verified.
     """
-    newest = report.newest_verified_at
-    if newest is None:
-        return None
-    require_aware(newest)
-    require_aware(report.started_at)
-    return max(0.0, (report.started_at - newest).total_seconds())
+    return report.newest_verified_sample_age_seconds
 
 
 def record_from_report(report: VerificationReport) -> VerificationRecord:
@@ -254,7 +246,12 @@ def from_item(item: Mapping[str, Mapping[str, Any]]) -> VerificationRecord:
         mismatch_count=int(number("mismatch_count")),
         missing_count=int(number("missing_count")),
         error_count=int(number("error_count")),
-        passed=bool(item["passed"]["BOOL"]),
+        passed=(
+            bool(item["passed"]["BOOL"])
+            and int(number("sample_size")) > 0
+            and int(number("verified_count")) == int(number("sample_size"))
+            and not any(number(name) for name in ("mismatch_count", "missing_count", "error_count"))
+        ),
         newest_verified_at=optional_time("newest_verified_at"),
         oldest_verified_at=optional_time("oldest_verified_at"),
     )
@@ -265,7 +262,7 @@ def record_verification(
     table_name: str,
     report: VerificationReport,
 ) -> VerificationRecord:
-    """Write the RTO, RPO, and counts of ``report`` to ``table_name`` and return the record.
+    """Write the sample metrics and counts of ``report`` to ``table_name`` and return the record.
 
     Writing the same report twice overwrites the same item, so a retry does
     not create a duplicate run.
@@ -333,7 +330,7 @@ def _client(service: str) -> Any:
 
 
 def verify_handler(event: Mapping[str, Any] | None, context: object = None) -> dict[str, Any]:
-    """Run the restore verification and record its RTO and RPO.
+    """Run the restore verification and record its sample observations.
 
     Invoked by the nightly EventBridge schedule. Settings come from the
     environment:

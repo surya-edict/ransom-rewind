@@ -312,3 +312,22 @@ def test_handler_rejects_bad_sample_size(
     monkeypatch.setenv("SAMPLE_SIZE", value)
     with pytest.raises(VerificationConfigError, match="SAMPLE_SIZE"):
         verify_handler({})
+
+
+def test_empty_legacy_record_cannot_pass() -> None:
+    record = record_from_report(_report(()))
+    assert not record.passed
+    item = to_item(record)
+    assert item["passed"] == {"BOOL": False}
+    item["passed"] = {"BOOL": True}
+    assert not from_item(item).passed
+
+
+def test_sample_metric_aliases_preserve_legacy_names() -> None:
+    report = _report((_result("a", last_modified=T0 - timedelta(seconds=30)),))
+    record = record_from_report(report)
+    payload = record.to_dict()
+    assert payload["sample_duration_seconds"] == payload["rto_seconds"] == 1.25
+    assert payload["newest_verified_sample_age_seconds"] == payload["rpo_seconds"] == 30
+    assert report.to_dict()["sample_duration_seconds"] == 1.25
+    assert report.to_dict()["newest_verified_sample_age_seconds"] == 30

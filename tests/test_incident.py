@@ -133,3 +133,15 @@ def test_to_dict_writes_times_in_utc():
     ist = timezone(timedelta(hours=5, minutes=30))
     b = Burst("p", ("data/a",), T0.astimezone(ist), T0.astimezone(ist))
     assert build(b).to_dict()["started_at"] == "2026-12-15T09:30:00Z"
+
+
+def test_known_versions_are_preserved_in_payload_and_identity():
+    b = Burst("alice", ("bucket/a", "bucket/b"), T0, T0, (("bucket/a", "v1"),))
+    incident = build(b)
+    assert incident.objects[0].version_id == "v1"
+    assert incident.to_dict()["objects"] == [
+        {"bucket": "bucket", "key": "a", "version_id": "v1"},
+        {"bucket": "bucket", "key": "b"},
+    ]
+    other = build(Burst("alice", b.keys, T0, T0, (("bucket/a", "v2"),)))
+    assert other.incident_id != incident.incident_id

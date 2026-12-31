@@ -194,7 +194,10 @@ def test_lambda_roles_are_scoped_to_their_own_resources() -> None:
 
     rollback = _policy("rollback")
     assert '"s3:ListBucketVersions"' in rollback
-    assert '"s3:GetObject", "s3:GetObjectVersion", "s3:PutObject"' in rollback
+    assert (
+        '"s3:GetObject", "s3:GetObjectVersion", "s3:PutObject", "s3:AbortMultipartUpload"'
+        in rollback
+    )
     assert "s3:PutBucketPolicy" not in rollback
 
     for step in ("detect", "contain", "rollback"):
@@ -254,7 +257,7 @@ def test_verification_role_cannot_write_to_the_watched_bucket() -> None:
         _read_tf_files()["verification.tf"], 'data "aws_iam_policy_document" "verify"'
     )
     assert '"s3:ListBucket"' in verify
-    assert '"s3:PutObject", "s3:GetObject", "s3:DeleteObject"' in verify
+    assert '"s3:PutObject", "s3:GetObject", "s3:DeleteObject", "s3:AbortMultipartUpload"' in verify
     assert "aws_s3_bucket.scratch.arn}/*" in verify
     assert 'actions   = ["dynamodb:PutItem"]' in verify
     assert "aws_dynamodb_table.verification_results.arn" in verify
@@ -276,3 +279,16 @@ def test_containment_policy_writer_serialized_and_demo_opt_in() -> None:
     assert 'data.aws_caller_identity.current.account_id == "000000000000"' in function
     demo = _extract_block(files["variables.tf"], 'variable "localstack_demo"')
     assert "default     = false" in demo
+
+
+def test_multipart_cleanup_is_limited_to_incomplete_upload_parts() -> None:
+    files = _read_tf_files()
+    for filename, bucket in (("main.tf", "watched"), ("verification.tf", "scratch")):
+        lifecycle = _extract_block(
+            files[filename],
+            f'resource "aws_s3_bucket_lifecycle_configuration" "{bucket}_multipart_cleanup"',
+        )
+        assert f"bucket = aws_s3_bucket.{bucket}.id" in lifecycle
+        assert "abort_incomplete_multipart_upload" in lifecycle
+        assert "days_after_initiation = 1" in lifecycle
+        assert "noncurrent_version_expiration" not in lifecycle

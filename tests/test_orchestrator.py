@@ -441,19 +441,18 @@ def test_edge_cases_no_clean_version_and_delete_marker(aws, clock: Clock):
 
     assert second.status is ResponseStatus.PARTIAL
     assert second.all_succeeded is False
-    assert second.unresolved_count == 1
+    assert second.unresolved_count == 2
     report = second.rollback[0]
-    assert report.restored == 1
+    assert report.restored == 0
     assert report.no_clean_version == 1
 
+    # The later delete was not the Object Created version that raised the
+    # incident. Its writer is unknown: preserve it rather than resurrecting.
     outcomes = {o.key: o for o in report.outcomes}
-    assert outcomes["existing.pdf"].status is BatchKeyStatus.RESTORED
-    assert outcomes["existing.pdf"].result is not None
-    assert outcomes["existing.pdf"].result.replaced_delete_marker is True
+    assert outcomes["existing.pdf"].status is BatchKeyStatus.CONCURRENT_UPDATE
     assert outcomes["ransom-drop.pdf"].status is BatchKeyStatus.NO_CLEAN_VERSION
-
-    restored_body, _ = read_current(s3, BUCKET, "existing.pdf")
-    assert restored_body == PDF
+    versions = s3.list_object_versions(Bucket=BUCKET, Prefix="existing.pdf")
+    assert any(marker["IsLatest"] for marker in versions["DeleteMarkers"])
 
 
 def test_multi_bucket_incident_contains_and_rolls_back_both_buckets(aws, clock: Clock):

@@ -553,7 +553,8 @@ class Demo:
             raise DemoError("the status page did not return the verification run")
         self.say(
             f"        verified {record['verified_count']} of {record['sample_size']} sampled "
-            f"objects; RTO {record['rto_seconds']:.3f} s, RPO {record['rpo_seconds']:.3f} s"
+            f"objects; sample verification {record['sample_duration_seconds']:.3f} s, "
+            f"newest verified sample age {record['newest_verified_sample_age_seconds']:.3f} s"
         )
         self.say("        status page returned the same verification record")
 

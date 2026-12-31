@@ -98,3 +98,105 @@ test("initial load failure keeps details hidden", async () => {
   assert.equal(page.elements.details.hidden, true);
   assert.equal(page.elements.summary.textContent, "Could not load the latest run: offline");
 });
+
+// The mocked API can finish requests in either order without real-time sleeps.
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+test("an older successful response cannot erase the latest refresh error", async () => {
+  const page = await loadPage(() => reply(record("initial")));
+  const oldResponse = deferred();
+  const oldRefresh = page.refresh(() => oldResponse.promise);
+  await page.refresh(async () => { throw new Error("offline"); });
+  oldResponse.resolve(reply(record("old")));
+  await oldRefresh;
+  assert.equal(page.elements.details.hidden, true);
+  assert.equal(page.elements.summary.textContent, "Could not load the latest run: offline");
+});
+
+test("an older request failure cannot hide the most recent successful refresh", async () => {
+  const page = await loadPage(() => reply(record("initial")));
+  const oldResponse = deferred();
+  const oldRefresh = page.refresh(() => oldResponse.promise);
+  await page.refresh(() => reply(record("new", false)));
+  oldResponse.reject(new Error("obsolete request"));
+  await oldRefresh;
+  assert.equal(page.elements.details.hidden, false);
+  assert.equal(page.elements.summary.textContent, "");
+  assert.equal(page.elements.result.textContent, "Failed");
+  assert.equal(page.elements.run.textContent, "new");
+});
+
+test("an older successful response cannot replace a newer successful response", async () => {
+  const page = await loadPage(() => reply(record("initial")));
+  const oldResponse = deferred();
+  const oldRefresh = page.refresh(() => oldResponse.promise);
+  await page.refresh(() => reply(record("new", false)));
+  oldResponse.resolve(reply(record("old")));
+  await oldRefresh;
+  assert.equal(page.elements.details.hidden, false);
+  assert.equal(page.elements.result.textContent, "Failed");
+  assert.equal(page.elements.run.textContent, "new");
+});
+
+test("a delayed older JSON decode also cannot replace newer data", async () => {
+  const page = await loadPage(() => reply(record("initial")));
+  const oldJson = deferred();
+  const jsonStarted = deferred();
+  const oldRefresh = page.refresh(() => ({
+    ok: true,
+    json: async () => {
+      jsonStarted.resolve();
+      return oldJson.promise;
+    },
+  }));
+  await jsonStarted.promise;
+  await page.refresh(() => reply(record("new", false)));
+  oldJson.resolve({ bucket: "watched", record: record("old") });
+  await oldRefresh;
+  assert.equal(page.elements.run.textContent, "new");
+  assert.equal(page.elements.result.textContent, "Failed");
+});
+
+for (const passed of [false, true]) {
+  test("zero sampled objects are inconclusive even if legacy passed is " + passed, async () => {
+    const page = await loadPage(() => reply({
+      ...record("empty", passed),
+      sample_size: 0, total_objects: 0, verified_count: 0,
+      mismatch_count: 0, missing_count: 0, error_count: 0, rpo_seconds: null,
+    }));
+    assert.equal(page.elements.details.hidden, false);
+    assert.equal(page.elements.result.textContent, "No sample");
+    assert.equal(page.elements.result.className, "muted");
+    assert.equal(page.elements.summary.textContent, "No objects were sampled in this run.");
+    assert.equal(page.elements.sample.textContent, "0 of 0 objects");
+    assert.equal(page.elements.rpo.textContent, "unknown");
+
+    await page.refresh(() => reply(record("new")));
+    assert.equal(page.elements.result.textContent, "Passed");
+    assert.equal(page.elements.result.className, "passed");
+    assert.equal(page.elements.summary.textContent, "");
+  });
+}
+
+test("metric labels describe observed sample measurements while reading legacy API fields", async () => {
+  assert.match(html, /Sample verification duration<\/th>/);
+  assert.match(html, /Age of newest verified sample<\/th>/);
+  assert.doesNotMatch(html, /\bRTO\b|\bRPO\b/);
+  const page = await loadPage(() => reply(record("latest")));
+  assert.equal(page.elements.rto.textContent, "1.50 s");
+  assert.equal(page.elements.rpo.textContent, "42.00 s");
+});
+
+test("new measurement fields take precedence over backward-compatible aliases", async () => {
+  const page = await loadPage(() => reply({
+    ...record("latest"),
+    sample_duration_seconds: 2.5,
+    newest_verified_sample_age_seconds: null,
+  }));
+  assert.equal(page.elements.rto.textContent, "2.50 s");
+  assert.equal(page.elements.rpo.textContent, "unknown");
+});

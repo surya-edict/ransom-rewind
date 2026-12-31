@@ -38,7 +38,7 @@ resource "aws_cloudwatch_log_group" "verify" {
 
 resource "aws_lambda_function" "verify" {
   function_name = "${var.name_prefix}-verify"
-  description   = "Restores a random sample into the scratch bucket, checks SHA-256 hashes, and records RTO and RPO."
+  description   = "Restores a random sample into the scratch bucket, checks SHA-256 hashes, and records sample duration and age."
   role          = aws_iam_role.verify.arn
   runtime       = var.lambda_runtime
   handler       = "ransom_rewind.verification_store.verify_handler"
@@ -86,7 +86,7 @@ data "aws_iam_policy_document" "verify" {
 
   statement {
     sid       = "ManageScratchCopies"
-    actions   = ["s3:PutObject", "s3:GetObject", "s3:DeleteObject"]
+    actions   = ["s3:PutObject", "s3:GetObject", "s3:DeleteObject", "s3:AbortMultipartUpload"]
     resources = ["${aws_s3_bucket.scratch.arn}/*"]
   }
 
@@ -127,4 +127,23 @@ resource "aws_lambda_permission" "nightly_verification" {
   function_name = aws_lambda_function.verify.function_name
   principal     = "events.amazonaws.com"
   source_arn    = aws_cloudwatch_event_rule.nightly_verification.arn
+}
+
+# A Lambda can time out before aborting its multipart copy. Expire only
+# incomplete upload parts, not completed objects or historical versions.
+resource "aws_s3_bucket_lifecycle_configuration" "scratch_multipart_cleanup" {
+  bucket = aws_s3_bucket.scratch.id
+
+  rule {
+    id     = "abort-incomplete-multipart"
+    status = "Enabled"
+
+    filter {
+      prefix = ""
+    }
+
+    abort_incomplete_multipart_upload {
+      days_after_initiation = 1
+    }
+  }
 }

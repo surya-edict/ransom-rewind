@@ -19,7 +19,7 @@ The verification flow for each sampled key is:
 
 The returned ``VerificationReport`` includes wall-clock duration, per-key
 results, and the timestamps of the verified versions so later steps can record
-RTO and RPO metrics.
+sample duration and newest verified sample age.
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ import hashlib
 import random
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -38,15 +38,18 @@ from typing import Any, Protocol
 from botocore.exceptions import ClientError
 
 from ransom_rewind.burst import require_aware
+from ransom_rewind.multipart import MultipartCopyClient, multipart_copy
 
 # Error codes S3 uses when a key or version disappears before it can be read.
 _MISSING_CODES = frozenset({"NoSuchKey", "NoSuchVersion", "404"})
 
 # Default streaming chunk size (64 KiB) used when hashing S3 response bodies.
 _DEFAULT_CHUNK_SIZE = 64 * 1024
+_MAX_CHUNK_SIZE = 1024 * 1024
+_SMALL_OBJECT_LIMIT = 8 * 1024 * 1024
 
 
-class S3VerifierClient(Protocol):
+class S3VerifierClient(MultipartCopyClient, Protocol):
     """The S3 calls ``verify_restore`` makes on a boto3 S3 client."""
 
     def list_objects_v2(self, **kwargs: Any) -> dict[str, Any]: ...
@@ -138,7 +141,13 @@ class VerificationReport:
     @property
     def passed(self) -> bool:
         """True when every sampled key restored with a matching SHA-256 hash."""
-        return self.mismatch_count == 0 and self.missing_count == 0 and self.error_count == 0
+        return (
+            self.sample_size > 0
+            and self.verified_count == self.sample_size
+            and self.mismatch_count == 0
+            and self.missing_count == 0
+            and self.error_count == 0
+        )
 
     @property
     def newest_verified_at(self) -> datetime | None:
@@ -160,6 +169,21 @@ class VerificationReport:
         ]
         return min(timestamps) if timestamps else None
 
+    @property
+    def sample_duration_seconds(self) -> float:
+        """Elapsed sample verification time, not a production RTO."""
+        return max(0.0, self.duration_seconds)
+
+    @property
+    def newest_verified_sample_age_seconds(self) -> float | None:
+        """Age of the newest verified sample at run start, not a production RPO."""
+        newest = self.newest_verified_at
+        if newest is None:
+            return None
+        require_aware(newest)
+        require_aware(self.started_at)
+        return max(0.0, (self.started_at - newest).total_seconds())
+
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-ready dict representation of the report."""
         return {
@@ -169,6 +193,8 @@ class VerificationReport:
             "started_at": self.started_at.isoformat(),
             "finished_at": self.finished_at.isoformat(),
             "duration_seconds": round(self.duration_seconds, 6),
+            "sample_duration_seconds": round(self.sample_duration_seconds, 6),
+            "newest_verified_sample_age_seconds": self.newest_verified_sample_age_seconds,
             "total_objects": self.total_objects,
             "sample_size": self.sample_size,
             "verified_count": self.verified_count,
@@ -191,31 +217,37 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _read_and_hash(body: Any, chunk_size: int) -> tuple[bytes, str]:
-    """Read an S3 streaming body into memory while computing its SHA-256 digest."""
+def _read_and_hash(body: Any, chunk_size: int) -> tuple[bytes | None, str, int]:
+    """Hash bounded reads, retaining bytes only for small objects."""
     hasher = hashlib.sha256()
-    chunks: list[bytes] = []
+    data: bytearray | None = bytearray()
+    size = 0
     try:
         while True:
-            chunk = body.read(chunk_size)
+            chunk = body.read(min(chunk_size, _MAX_CHUNK_SIZE))
             if not chunk:
                 break
             hasher.update(chunk)
-            chunks.append(chunk)
+            size += len(chunk)
+            if data is not None:
+                if size > _SMALL_OBJECT_LIMIT:
+                    data = None
+                else:
+                    data.extend(chunk)
     finally:
         close = getattr(body, "close", None)
         if callable(close):
             close()
-    return b"".join(chunks), hasher.hexdigest()
+    return bytes(data) if data is not None else None, hasher.hexdigest(), size
 
 
 def _hash_stream(body: Any, chunk_size: int) -> tuple[str, int]:
-    """Stream an S3 body and return ``(sha256_hex, byte_count)`` without buffering it."""
+    """Hash a body without buffering its contents."""
     hasher = hashlib.sha256()
     size = 0
     try:
         while True:
-            chunk = body.read(chunk_size)
+            chunk = body.read(min(chunk_size, _MAX_CHUNK_SIZE))
             if not chunk:
                 break
             hasher.update(chunk)
@@ -241,14 +273,13 @@ def _build_scratch_key(scratch_prefix: str, run_id: str, key: str) -> str:
     return f"{run_id}/{clean_key}"
 
 
-def list_bucket_keys(
+def _iter_bucket_keys(
     s3_client: S3VerifierClient,
     bucket: str,
     *,
     prefix: str = "",
-) -> list[str]:
-    """Return every live object key in ``bucket``, following all pages."""
-    keys: list[str] = []
+) -> Iterator[str]:
+    """Yield live object keys, following all pages."""
     token: str | None = None
     while True:
         kwargs: dict[str, Any] = {"Bucket": bucket}
@@ -260,13 +291,37 @@ def list_bucket_keys(
         for item in response.get("Contents", []):
             key = item.get("Key")
             if isinstance(key, str):
-                keys.append(key)
+                yield key
         if not response.get("IsTruncated"):
             break
         token = response.get("NextContinuationToken")
         if not token:
             break
-    return keys
+
+
+def list_bucket_keys(s3_client: S3VerifierClient, bucket: str, *, prefix: str = "") -> list[str]:
+    """Return all live object keys."""
+    return list(_iter_bucket_keys(s3_client, bucket, prefix=prefix))
+
+
+def _sample_bucket(
+    s3_client: S3VerifierClient,
+    bucket: str,
+    config: VerifierConfig,
+    rng: random.Random | None,
+) -> tuple[list[str], int]:
+    """Uniform reservoir sampling with memory proportional to sample size."""
+    chooser = rng if rng is not None else random.Random()
+    sample: list[str] = []
+    total = 0
+    for total, key in enumerate(_iter_bucket_keys(s3_client, bucket, prefix=config.prefix), 1):
+        if len(sample) < config.sample_size:
+            sample.append(key)
+        else:
+            index = chooser.randrange(total)
+            if index < config.sample_size:
+                sample[index] = key
+    return sample, total
 
 
 def select_sample(
@@ -314,32 +369,50 @@ def verify_key(
             require_aware(raw_modified)
             last_modified = raw_modified
 
-        orig_bytes, original_sha256 = _read_and_hash(orig_resp["Body"], cfg.chunk_size)
-        size_bytes = len(orig_bytes)
+        orig_bytes, original_sha256, size_bytes = _read_and_hash(orig_resp["Body"], cfg.chunk_size)
+        metadata: dict[str, Any] = {}
+        content_type = orig_resp.get("ContentType")
+        if isinstance(content_type, str) and content_type:
+            metadata["ContentType"] = content_type
+        etag = orig_resp.get("ETag")
+        if not isinstance(etag, str):
+            etag = None
 
-        # On a versioned bucket, read back via VersionId so the versioned
-        # restore path itself is exercised rather than only the latest pointer.
-        if version_id is not None and version_id != "null":
-            ver_resp = s3_client.get_object(
-                Bucket=source_bucket,
-                Key=key,
-                VersionId=version_id,
+        if orig_bytes is None:
+            wrote_scratch = True
+            multipart_copy(
+                s3_client,
+                source_bucket=source_bucket,
+                source_key=key,
+                source_version_id=version_id,
+                source_etag=etag,
+                destination_bucket=scratch_bucket,
+                destination_key=scratch_key,
+                size_bytes=size_bytes,
+                create_kwargs=metadata,
             )
-            restore_bytes, _ = _read_and_hash(ver_resp["Body"], cfg.chunk_size)
-            content_type = ver_resp.get("ContentType")
         else:
             restore_bytes = orig_bytes
-            content_type = orig_resp.get("ContentType")
-
-        put_kwargs: dict[str, Any] = {
-            "Bucket": scratch_bucket,
-            "Key": scratch_key,
-            "Body": restore_bytes,
-        }
-        if isinstance(content_type, str) and content_type:
-            put_kwargs["ContentType"] = content_type
-        s3_client.put_object(**put_kwargs)
-        wrote_scratch = True
+            if version_id is not None:
+                get_kwargs: dict[str, Any] = {
+                    "Bucket": source_bucket,
+                    "Key": key,
+                    "VersionId": version_id,
+                }
+                if etag:
+                    get_kwargs["IfMatch"] = etag
+                ver_resp = s3_client.get_object(**get_kwargs)
+                restored, _, _ = _read_and_hash(ver_resp["Body"], cfg.chunk_size)
+                if restored is None:
+                    raise ValueError("version changed size during bounded restore")
+                restore_bytes = restored
+                content_type = ver_resp.get("ContentType")
+                if isinstance(content_type, str) and content_type:
+                    metadata["ContentType"] = content_type
+            wrote_scratch = True
+            s3_client.put_object(
+                Bucket=scratch_bucket, Key=scratch_key, Body=restore_bytes, **metadata
+            )
 
         scratch_resp = s3_client.get_object(Bucket=scratch_bucket, Key=scratch_key)
         restored_sha256, _ = _hash_stream(scratch_resp["Body"], cfg.chunk_size)
@@ -365,10 +438,12 @@ def verify_key(
                 else f"SHA-256 mismatch: expected {original_sha256}, got {restored_sha256}"
             ),
         )
-    except ClientError as exc:
+    except Exception as exc:
         elapsed_ms = (timer() - start) * 1000.0
         status = (
-            KeyVerificationStatus.MISSING if _is_missing_error(exc) else KeyVerificationStatus.ERROR
+            KeyVerificationStatus.MISSING
+            if isinstance(exc, ClientError) and _is_missing_error(exc)
+            else KeyVerificationStatus.ERROR
         )
         return KeyVerificationResult(
             key=key,
@@ -415,8 +490,7 @@ def verify_restore(
     require_aware(started_at)
     mono_start = timer()
 
-    all_keys = list_bucket_keys(s3_client, source_bucket, prefix=cfg.prefix)
-    sampled_keys = select_sample(all_keys, cfg.sample_size, rng=rng)
+    sampled_keys, total_objects = _sample_bucket(s3_client, source_bucket, cfg, rng)
 
     results = tuple(
         verify_key(
@@ -447,7 +521,7 @@ def verify_restore(
         started_at=started_at,
         finished_at=finished_at,
         duration_seconds=duration_seconds,
-        total_objects=len(all_keys),
+        total_objects=total_objects,
         sample_size=len(results),
         verified_count=verified_count,
         mismatch_count=mismatch_count,

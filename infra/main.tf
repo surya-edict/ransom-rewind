@@ -63,7 +63,7 @@ resource "aws_cloudwatch_event_rule" "object_created" {
   })
 }
 
-# DynamoDB table storing per-principal burst detection state (matches burst_store.py).
+# DynamoDB table storing per-principal burst state and idempotent event receipts.
 resource "aws_dynamodb_table" "burst_state" {
   name         = "${var.name_prefix}-burst-state"
   billing_mode = "PAY_PER_REQUEST"
@@ -80,7 +80,7 @@ resource "aws_dynamodb_table" "burst_state" {
   }
 }
 
-# DynamoDB table recording nightly restore verification runs (RTO, RPO, sample size).
+# DynamoDB table recording sample verification duration, age, and counts.
 resource "aws_dynamodb_table" "verification_results" {
   name         = "${var.name_prefix}-verification-results"
   billing_mode = "PAY_PER_REQUEST"
@@ -95,5 +95,24 @@ resource "aws_dynamodb_table" "verification_results" {
   attribute {
     name = "run_at"
     type = "S"
+  }
+}
+
+# A Lambda can time out before aborting its multipart copy. Expire only
+# incomplete upload parts, not completed objects or historical versions.
+resource "aws_s3_bucket_lifecycle_configuration" "watched_multipart_cleanup" {
+  bucket = aws_s3_bucket.watched.id
+
+  rule {
+    id     = "abort-incomplete-multipart"
+    status = "Enabled"
+
+    filter {
+      prefix = ""
+    }
+
+    abort_incomplete_multipart_upload {
+      days_after_initiation = 1
+    }
   }
 }

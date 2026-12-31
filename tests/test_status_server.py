@@ -130,7 +130,7 @@ def test_static_page_is_served() -> None:
         status, content_type, text = _get(base + "/")
     assert status == 200
     assert content_type.startswith("text/html")
-    assert "Last verified restore" in text
+    assert "Latest restore verification" in text
 
 
 def test_read_failure_returns_502_without_details() -> None:

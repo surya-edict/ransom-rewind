@@ -204,7 +204,7 @@ def test_verify_restore_empty_bucket() -> None:
 
     report = verify_restore(s3, SOURCE_BUCKET, SCRATCH_BUCKET)
 
-    assert report.passed is True
+    assert report.passed is False
     assert report.total_objects == 0
     assert report.sample_size == 0
     assert report.results == ()
@@ -353,3 +353,114 @@ def test_verify_restore_report_to_dict_is_json_serializable() -> None:
     assert len(decoded["results"]) == 1
     assert decoded["results"][0]["status"] == "verified"
     assert decoded["results"][0]["duration_ms"] == pytest.approx(500.0)
+
+
+@mock_aws
+def test_large_object_uses_multipart_and_bounded_reads(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ransom_rewind import verifier
+
+    s3 = boto3.client("s3", region_name="us-east-1")
+    _make_buckets(s3)
+    data = b"abcdefgh" * (1024 * 1024 + 1)
+    source = s3.put_object(Bucket=SOURCE_BUCKET, Key="large.bin", Body=data)
+    original_get = s3.get_object
+    original_put = s3.put_object
+
+    class BoundedBody:
+        def __init__(self, body: Any) -> None:
+            self.body = body
+
+        def read(self, size: int) -> bytes:
+            assert 0 < size <= 1024 * 1024
+            return self.body.read(size)
+
+        def close(self) -> None:
+            self.body.close()
+
+    def get(**kwargs: Any) -> dict[str, Any]:
+        response = original_get(**kwargs)
+        response["Body"] = BoundedBody(response["Body"])
+        return response
+
+    def put(**kwargs: Any) -> dict[str, Any]:
+        assert kwargs["Bucket"] != SCRATCH_BUCKET
+        return original_put(**kwargs)
+
+    monkeypatch.setattr(s3, "get_object", get)
+    monkeypatch.setattr(s3, "put_object", put)
+    report = verify_restore(
+        s3, SOURCE_BUCKET, SCRATCH_BUCKET, config=VerifierConfig(chunk_size=32 * 1024 * 1024)
+    )
+    assert report.passed
+    assert report.results[0].version_id == source["VersionId"]
+    assert report.results[0].original_sha256 == verifier.sha256_bytes(data)
+    assert report.results[0].size_bytes == len(data)
+    assert list_bucket_keys(s3, SCRATCH_BUCKET) == []
+
+
+@mock_aws
+def test_cleanup_after_ambiguous_put(monkeypatch: pytest.MonkeyPatch) -> None:
+    s3 = boto3.client("s3", region_name="us-east-1")
+    _make_buckets(s3)
+    s3.put_object(Bucket=SOURCE_BUCKET, Key="a", Body=b"data")
+    original = s3.put_object
+
+    def put(**kwargs: Any) -> dict[str, Any]:
+        original(**kwargs)
+        raise _client_error("InternalError")
+
+    monkeypatch.setattr(s3, "put_object", put)
+    report = verify_restore(s3, SOURCE_BUCKET, SCRATCH_BUCKET)
+    assert not report.passed
+    assert report.error_count == 1
+    assert list_bucket_keys(s3, SCRATCH_BUCKET) == []
+
+
+def test_reservoir_sampling_across_pages() -> None:
+    from ransom_rewind.verifier import _sample_bucket
+
+    class Paged:
+        def list_objects_v2(self, **kwargs: Any) -> dict[str, Any]:
+            page = int(kwargs.get("ContinuationToken", "0"))
+            assert kwargs["Prefix"] == "docs/"
+            return {
+                "Contents": [{"Key": f"docs/{i}"} for i in range(4 * page, 4 * page + 4)],
+                "IsTruncated": page < 2,
+                "NextContinuationToken": str(page + 1),
+            }
+
+    sample, total = _sample_bucket(
+        Paged(), SOURCE_BUCKET, VerifierConfig(sample_size=3, prefix="docs/"), random.Random(2)
+    )
+    assert total == 12
+    assert len(set(sample)) == 3
+    assert (
+        sample
+        == _sample_bucket(
+            Paged(), SOURCE_BUCKET, VerifierConfig(sample_size=3, prefix="docs/"), random.Random(2)
+        )[0]
+    )
+    assert any(int(key.split("/")[-1]) >= 4 for key in sample)
+
+
+@mock_aws
+def test_null_version_is_reread_exactly(monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+
+    s3 = boto3.client("s3", region_name="us-east-1")
+    _make_buckets(s3, versioned=False)
+    s3.put_object(Bucket=SOURCE_BUCKET, Key="a", Body=b"data")
+    real_get = s3.get_object
+    calls: list[dict[str, Any]] = []
+
+    def get(**kwargs: Any) -> dict[str, Any]:
+        if kwargs["Bucket"] == SOURCE_BUCKET:
+            calls.append(kwargs)
+            return {"VersionId": "null", "ETag": '"tag"', "Body": io.BytesIO(b"data")}
+        return real_get(**kwargs)
+
+    monkeypatch.setattr(s3, "get_object", get)
+    report = verify_restore(s3, SOURCE_BUCKET, SCRATCH_BUCKET)
+    assert report.passed
+    assert calls[1]["VersionId"] == "null"
+    assert calls[1]["IfMatch"] == '"tag"'

@@ -317,3 +317,14 @@ def test_detection_retries_burst_state_conflicts() -> None:
     matching = [rule for rule in retries if "BurstStateConflict" in rule["ErrorEquals"]]
     assert len(matching) == 1
     assert matching[0]["JitterStrategy"] == "FULL"
+
+
+def test_only_detection_retries_ambiguous_runtime_loss() -> None:
+    tasks = _lambda_tasks(_load_asl())
+    ambiguous = {"States.Timeout", "Lambda.Unknown", "Sandbox.Timedout"}
+    for name, task in tasks.items():
+        errors = {error for retry in task["Retry"] for error in retry["ErrorEquals"]}
+        if name == "DetectObject":
+            assert ambiguous <= errors
+        else:
+            assert not ambiguous & errors

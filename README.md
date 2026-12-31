@@ -4,8 +4,8 @@
 
 Ransom-Rewind watches an S3 bucket for ransomware-style writes and is designed
 to block an identified writer and roll affected objects back to their last clean version. A
-nightly check then restores a sample of objects to prove the rollback works and
-records how long it took.
+nightly check copies a sample of current objects and compares bytes to verify
+read/copy integrity. It records how long the sample verification took.
 
 The project is under development. Detection, containment, rollback,
 plain-Python orchestration, the Step Functions state machine definition, and
@@ -17,7 +17,8 @@ bucket policy Deny statement for the writer, rollback finds and restores the
 last clean version of each affected key with progress reporting and safe
 retries, the orchestrator runs all three stages in one call, the ASL
 definition wires the stages together for Step Functions, Terraform defines
-the infrastructure, the nightly verification records RTO and RPO in
+the infrastructure, the nightly verification records sample duration and
+newest verified sample age in
 DynamoDB, and a status page shows the latest verification run. The [status](#status) table below shows
 what exists. The demo runs on [LocalStack](https://www.localstack.cloud/), a
 local AWS emulator, so no AWS account is needed. The Terraform is plain AWS
@@ -47,7 +48,7 @@ definition, the Terraform configuration, the ransomware simulator, the restore
 verifier, and the nightly verification run exist: one function can score each
 new object, track bursts in DynamoDB, block the offending principal in the
 bucket policy, and restore affected keys to their last clean version, and a
-scheduled Lambda restores a sample and records the RTO and RPO of each run,
+scheduled Lambda restores a sample and records the observed duration and age,
 and the status page shows the latest run
 (see [Status](#status)).
 
@@ -68,8 +69,8 @@ and the status page shows the latest run
    encrypted versions stay in the version history for investigation.
 4. **Verification.** Every night a scheduled run restores a random sample of
    objects into a separate scratch bucket and compares SHA-256 hashes with the
-   originals. It records the recovery time (RTO) and the recovery point (RPO)
-   of each run in DynamoDB. A small status page shows the last verified
+   originals. It records sample verification duration and newest verified
+   sample age in DynamoDB, not production RTO/RPO. A small status page shows the last verified
    restore, how long it took, and how many objects were checked.
 
 ## Scoring
@@ -151,14 +152,21 @@ them can be recycled. [`src/ransom_rewind/burst_store.py`](src/ransom_rewind/bur
 applies the same rule with the counts kept in a DynamoDB table:
 
 - One item per principal (partition key `principal`) holds the counted keys
-  with their write times, the newest event time seen, a version number and an
+  with their write times and S3 version IDs when known, the newest event time
+  seen, a version number and an
   `expires_at` attribute.
 - Each call reads the item with a consistent read, applies the rule and writes
   the item back only if the version has not changed since the read. If another
   call got there first, it waits for a short random time that grows with each
   conflict, then reads again and retries, up to 20 times, and raises
-  `BurstStateConflict` if every attempt fails. No write is
-  lost, and a burst is returned to exactly one caller.
+  `BurstStateConflict` if every attempt fails.
+- Each suspicious event has a separate receipt row committed atomically with
+  the counter update in a DynamoDB transaction. It retains the event result
+  and affected versions when known. After a lost Lambda response or duplicate
+  delivery, the stored receipt replays the outcome without recounting or
+  requiring the source object to still exist. Receipts are retained for 15
+  days; TTL deletion may lag. Transactions and receipt storage add cost on
+  actual AWS. Legacy calls without an event identity use count-only behavior.
 - `expires_at` is the end of the window plus one hour and is meant as the
   table's TTL attribute, so DynamoDB removes the items of principals that went
   quiet. TTL deletion can lag; an expired item that is still there does no
@@ -248,9 +256,9 @@ order of the writes; in this example the other nine are
 - `started_at` is the time of the first counted write. Rollback will look for
   versions written before it.
 - `incident_id` is a hash of the principal, the start time and the objects, so
-  the same burst always gets the same id. That makes it safe to use as the Step
-  Functions execution name later: a second start with the same name is
-  rejected rather than running the response twice.
+  the same burst always gets the same id. Known affected version IDs are
+  included. Direct EventBridge routing can still start more than one execution;
+  receipt replay and rollback destination guards make duplicates safer.
 - The incident is also logged at error level as JSON, so a log-based alarm can
   match it.
 
@@ -340,15 +348,27 @@ Details:
 
 `restore_key` writes that clean version back as the newest version:
 
-- It reads the clean version in full with `GetObject` and writes it back with
-  `PutObject`, preserving `ContentType`, HTTP headers (`CacheControl`,
-  `ContentDisposition`, `ContentEncoding`, `ContentLanguage`) and user
-  `Metadata`. It never uses `CopyObject`, because LocalStack rejects a
-  same-key `CopyObject` from an old version. Existing versions and delete
-  markers are left in place.
+- It always selects the exact source version, including literal `null`
+  for an object created before versioning. A source ETag/size change is
+  unresolved, never silently restored.
+- Small objects (up to 8 MiB) use bounded GetObject and PutObject. Larger
+  objects use server-side multipart copy of the exact source version; the
+  Lambda does not buffer the complete object. Both preserve ContentType,
+  CacheControl, ContentDisposition, ContentEncoding, ContentLanguage and user
+  Metadata. Existing versions and delete markers are left in place.
+- Known suspicious destination version IDs from the incident must match the
+  current version (except an already-restored/no-op object). Replays do not
+  overwrite a later live write or an unattributed new delete marker.
+  A mutable current `null` version cannot be safely identified by ID alone.
+  The final write or multipart completion uses S3 If-Match/If-None-Match;
+  a concurrent change is reported as `concurrent_update`, not retried against
+  the new destination. Version identity is also rechecked before the write,
+  but S3's ETag precondition cannot atomically distinguish metadata-only
+  rewrites with identical content. Manual legacy calls without a recorded
+  target version still use the first inspected snapshot and conditional write.
 - If the key currently ends in a delete marker written at or after
-  `started_at`, writing the clean version back makes the key live again and
-  sets `replaced_delete_marker`. If the latest delete marker was written
+  `started_at`, a manual restore without a conflicting expected target
+  version can make the key live again and set `replaced_delete_marker`. If the latest delete marker was written
   before `started_at`, the key was already deleted before the incident and is
   left deleted (`already_deleted`). If a pre-incident delete marker is the last
   pre-incident state but the key is currently live, the key is left untouched
@@ -360,7 +380,7 @@ Details:
 - If the current version is already the clean version, or matches its size and
   single-part MD5 ETag from an earlier restore, nothing is written
   (`already_clean`). If the chosen version disappears before the full read,
-  the result is `source_missing`.
+  the result is `source_missing`; a changed source is `source_changed`.
 
 `restore_keys` restores a whole list of keys, such as the affected keys of an
 incident, and returns a `BatchRestoreReport`:
@@ -373,9 +393,9 @@ incident, and returns a `BatchRestoreReport`:
   means throttling (`SlowDown` and similar codes), `RequestTimeout`, a server
   fault (HTTP 5xx) or a lost connection. The waits grow with each retry and
   are capped; `RetryPolicy` sets the number of attempts (4 by default) and the
-  delays, and `sleep` can be replaced in tests. Because `restore_key` is
-  idempotent, a retry never writes a second copy, even when the first write
-  reached S3 but its response was lost.
+  delays, and `sleep` can be replaced in tests. Retries retain the original
+  destination snapshot. A known already-restored single-part copy is a no-op;
+  an ambiguous multipart completion is left unresolved rather than guessing.
 - Permanent errors such as `AccessDenied` or `NoSuchBucket` are not retried.
   A key that still fails is recorded as `failed`, with the error type, S3
   error code and message, and whether the error was transient. The batch then
@@ -387,7 +407,7 @@ incident, and returns a `BatchRestoreReport`:
   `no_clean_version`, `source_missing` and `failed`, the per-key outcomes, the
   number of attempts and retries, and the duration. `failed_keys` lists keys
   that raised errors; `unresolved_keys` lists missing clean/source versions
-  and previously deleted keys needing review. Neither unresolved nor failed
+  previously deleted keys, source changes and destination conflicts. Neither unresolved nor failed
   keys count as successful rollback.
 
 ## Orchestration
@@ -423,14 +443,19 @@ incident response workflow in Amazon States Language:
   and stores the result at `$.containment`. If the writer is not specifically
   identified, containment fails safely and rollback does not start.
 - `RollbackObjects` invokes the rollback Lambda with `$.detection.incident`
-  and `$.containment`, storing the summary at `$.rollback`.
+  and `$.containment`, storing bounded per-key outcomes and totals (not full
+  version histories) at `$.rollback`. The result is capped at 48 KiB; if needed
+  it keeps only aggregate counts and marks the detail truncated. Per-key
+  results are logged for review, and local BatchRestoreReport still provides
+  the complete in-process version history.
 - `CheckRollbackOutcome` ends at `ResponseComplete` only when
   `all_succeeded` is true and both `failed_count` and `unresolved_count` are
   explicitly zero; otherwise it fails at `PartialResponse` (`PartialRollback`).
 
 `DetectObject` also retries `BurstStateConflict` up to three times, with
-full jitter starting at one second. That error means the suspicious write
-was not recorded, so retrying it does not count the write twice.
+full jitter starting at one second. Detection also retries ambiguous timeout
+and runtime-loss errors. A persisted receipt replays a committed event
+without counting it twice.
 
 Each Lambda task retries transient service errors
 (`Lambda.ServiceException`, `Lambda.AWSLambdaException`,
@@ -610,37 +635,42 @@ defaults to `AWS_REGION` or `AWS_DEFAULT_REGION`.
 ## Restore verifier
 
 [`src/ransom_rewind/verifier.py`](src/ransom_rewind/verifier.py) checks that
-objects in the watched bucket can actually be restored without corruption.
-`verify_restore` lists live keys in the source bucket, picks a random sample
+a sample of current objects in the watched bucket can be read and copied
+without corruption. It does not prove their contents are known-good.
+`verify_restore` walks the paginated listing with bounded-memory reservoir sampling
 (default 10 keys), restores each sampled object into a separate scratch bucket,
 reads the restored copy back, and compares the SHA-256 hashes of the original
 and restored bytes.
 
-On a versioned bucket each key is read back using its `VersionId` before being
-written to the scratch bucket, exercising the same versioned read path that
-rollback relies on. Scratch copies are written under a run-scoped prefix
+On a versioned bucket small keys are read back using their exact VersionId
+(including literal null) before being written to scratch. Large keys are copied
+server-side using versioned multipart copy. Source and destination hashes are
+computed with bounded streaming reads; only small object data is retained. Scratch copies are written under a run-scoped prefix
 (`verify/<run_id>/<key>`) and deleted once checked unless `cleanup=False` is
 passed. Refusing to run when the source and scratch buckets are the same
 prevents test restores from touching the watched bucket.
 
 Each run returns a `VerificationReport` with wall-clock duration, per-key
 results (`verified`, `mismatch`, `missing`, or `error`), and the oldest and
-newest verified object timestamps, ready for recording RTO and RPO metrics.
+newest verified object timestamps. Zero sampled objects is not a successful verification.
 
-## Nightly verification and RTO/RPO records
+## Nightly verification and sample measurements
 
 [`src/ransom_rewind/verification_store.py`](src/ransom_rewind/verification_store.py)
 records the result of each verification run in the
 `<name_prefix>-verification-results` table and provides `verify_handler`, the
 Lambda entry point that the nightly schedule invokes.
 
-- **RTO** is the wall-clock duration of the verification run in seconds:
-  listing the bucket, sampling, restoring each sampled object into the scratch
-  bucket, reading it back, and comparing hashes.
-- **RPO** is the age, at the start of the run, of the newest object version
-  that was restored and verified, in seconds. It says how recent the data is
-  that the run proved can be recovered. If no sampled object verified, the RPO
-  is unknown and left out of the item.
+- **Sample verification duration** is the wall-clock time to list, sample,
+  copy, read and compare the sampled objects, in seconds.
+- **Newest verified sample age** is the age at run start of the newest object
+  version whose copied bytes matched. When there is no verified sample it is
+  unknown. This is not a data-loss measurement.
+
+These measured values are not recovery objectives or a full-bucket recovery
+guarantee. JSON exposes `sample_duration_seconds` and
+`newest_verified_sample_age_seconds`; legacy DynamoDB and JSON
+`rto_seconds` / `rpo_seconds` fields are retained for compatibility.
 
 Each item uses the table's keys: `bucket` is the checked bucket, and
 `run_at` is the UTC start time in a fixed-width form followed by `#` and the
@@ -654,8 +684,8 @@ bucket, which the status page will read.
 `verify_handler` reads `SOURCE_BUCKET`, `SCRATCH_BUCKET`,
 `VERIFICATION_TABLE`, and optionally `SAMPLE_SIZE` (default 10) from its
 environment, runs the verification, stores the record, and returns it. A run
-that finds a mismatch, a missing object, or an error is still recorded, with
-`passed` set to false.
+that finds a mismatch, a missing object, an error, or an empty sample is
+recorded with `passed` false.
 
 On LocalStack 4.14.0, after `tflocal apply` and uploading 15 text files, a
 direct invocation of `ransom-rewind-verify` sampled 10 objects, verified all
@@ -670,8 +700,9 @@ trigger itself was not observed on the emulator.
 
 The status page in [`status/`](status/) is plain HTML and a small JavaScript
 file. It shows the last verified restore: whether it passed, when it started,
-the restore duration (RTO), the recovery point (RPO), the sample size, the
-counts per outcome, and the run id. The page refreshes every 60 seconds.
+the sample verification duration, latest verified sample age, sample size,
+counts per outcome, and run id. Zero sampled objects displays No sample. The
+page refreshes every 60 seconds and ignores out-of-order responses.
 
 A browser cannot read DynamoDB directly, so
 [`src/ransom_rewind/status_server.py`](src/ransom_rewind/status_server.py)
@@ -692,8 +723,8 @@ python -m ransom_rewind.status_server \\
 Then open `http://127.0.0.1:8080/`.
 
 On LocalStack 4.14.0, after applying the Terraform, uploading three files and
-invoking `ransom-rewind-verify`, the page showed a passed run with an RTO of
-0.06 s, an RPO of 32.38 s, and a sample of 3 of 3 objects. These are emulator
+invoking `ransom-rewind-verify`, the page showed a passed run with a sample duration of
+0.06 s, newest verified sample age of 32.38 s, and a sample of 3 of 3 objects. These are emulator
 timings. This check found that `latest_verification` used `bucket`, a
 DynamoDB reserved word, directly in its key condition. moto accepted it, but
 LocalStack rejected the query, so the condition now uses an expression
@@ -753,7 +784,7 @@ asynchronous step (default 180).
 | Part | Status |
 | --- | --- |
 | Scoring of single objects (entropy and file-type check) with tests | Done |
-| CI: lint and tests on Python 3.11 and 3.12, plus Terraform format and validate | Done |
+| CI: Python 3.11/3.12 lint/tests, Node 24 status tests, Terraform fmt/validate | Done |
 | Burst rule (suspicious writes per principal in a time window) with tests | Done |
 | Parsing of EventBridge "Object Created" events with tests | Done |
 | Lambda handler: ranged read and scoring of each new object, with tests | Done |
@@ -770,7 +801,7 @@ asynchronous step (default 180).
 | EventBridge starts the state machine directly, so each upload is detected once | Done |
 | Ransomware simulator for test buckets | Done |
 | Restore verifier (random sample to scratch bucket, SHA-256 check), with tests | Done |
-| Nightly restore check with RTO and RPO in DynamoDB, scheduled in Terraform, with tests | Done |
+| Nightly sample verification measurements in DynamoDB with schedule and tests | Done |
 | Status page reading the latest verification run, with tests | Done |
 | Local demo (`make demo`) | Done |
 | Screenshots of the local demo | Planned |
@@ -792,6 +823,7 @@ python -m venv .venv
 python -m pip install -e ".[dev]"
 make test
 make lint
+node --test tests/status_page.test.js
 ```
 
 `make lint` runs `ruff check`, `ruff format --check` and `mypy` in strict mode
@@ -810,13 +842,18 @@ account with plain `terraform`.
 
 - The demo and any timings come from LocalStack, not from real AWS. The
   emulator does not reproduce real latency, throttling, IAM or KMS behaviour,
-  so RTO numbers measured there are emulator numbers.
+  so sample timings measured there are emulator numbers, not RTO/RPO.
 - LocalStack stores a bucket policy Deny but does not enforce it. Containment
   is checked by reading the policy document, not by expecting a write to fail.
 - Detection is based on content. It can miss ransomware that leaves files
   looking normal, and it can flag unusual but legitimate files such as
   encrypted backups. That is why one suspicious object is only a hint and the
   burst rule makes the decision.
+- Bounded-memory multipart copies and verification avoid buffering large
+  objects, but very large transfers or listings may still exceed Lambda's
+  300-second limit. Incomplete multipart parts are aborted on errors or
+  cleaned by a one-day lifecycle rule. Long-running work requires a durable
+  worker rather than treating a timed-out Lambda as a successful restore.
 - Rollback depends on S3 versioning being on. Versions that were deleted, or
   objects that were already encrypted before versioning was enabled, cannot be
   restored.

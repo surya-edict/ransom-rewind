@@ -14,7 +14,10 @@
             "Lambda.ServiceException",
             "Lambda.AWSLambdaException",
             "Lambda.SdkClientException",
-            "Lambda.TooManyRequestsException"
+            "Lambda.TooManyRequestsException",
+            "States.Timeout",
+            "Lambda.Unknown",
+            "Sandbox.Timedout"
           ],
           "IntervalSeconds": 2,
           "MaxAttempts": 3,

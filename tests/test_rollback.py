@@ -1267,3 +1267,163 @@ def test_rollback_does_not_cross_delete_marker_to_older_incarnation(s3, clock, p
     result = restore_key(s3, BUCKET, "old.txt", START)
     assert result.status is RestoreStatus.NO_CLEAN_VERSION
     assert put_calls == []
+
+
+def test_restore_reads_exact_historical_null_version(s3, clock):
+    s3.create_bucket(Bucket="rr-existing-before-versioning")
+    clock.at(0)
+    s3.put_object(Bucket="rr-existing-before-versioning", Key="notes.txt", Body=NOTES)
+    s3.put_bucket_versioning(
+        Bucket="rr-existing-before-versioning", VersioningConfiguration={"Status": "Enabled"}
+    )
+    clock.at(600)
+    current_id = s3.put_object(
+        Bucket="rr-existing-before-versioning", Key="notes.txt", Body=encrypted()
+    )["VersionId"]
+    result = restore_key(
+        s3, "rr-existing-before-versioning", "notes.txt", START, expected_version_id=current_id
+    )
+    assert result.status is RestoreStatus.RESTORED
+    assert result.source_version_id == "null"
+    assert (
+        s3.get_object(Bucket="rr-existing-before-versioning", Key="notes.txt")["Body"].read()
+        == NOTES
+    )
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+def test_conditional_rollback_preserves_new_legitimate_update(s3, clock, deleted):
+    key = "notes.txt"
+    put(s3, clock, key, NOTES, 0)
+    put(s3, clock, key, encrypted(), 600)
+    if deleted:
+        delete(s3, clock, key, 601)
+    new_bytes = b"legitimate new document"
+
+    class RacingS3(FaultyS3):
+        def put_object(self, **kwargs):
+            clock.at(700)
+            self.client.put_object(Bucket=BUCKET, Key=key, Body=new_bytes)
+            assert ("IfNoneMatch" if deleted else "IfMatch") in kwargs
+            return self.client.put_object(**kwargs)
+
+    report = restore_keys(RacingS3(s3, {}), BUCKET, [key], START)
+    assert report.outcomes[0].status is BatchKeyStatus.CONCURRENT_UPDATE
+    assert report.unresolved_keys == (key,)
+    assert report.attempts == 1
+    assert current_body(s3, key) == new_bytes
+
+
+def test_replayed_incident_does_not_overwrite_newer_version(s3, clock, put_calls):
+    key = "notes.txt"
+    put(s3, clock, key, NOTES, 0)
+    attacked = put(s3, clock, key, encrypted(), 600)
+    new_bytes = b"legitimate new document"
+    put(s3, clock, key, new_bytes, 700)
+    put_calls.clear()
+    report = restore_keys(s3, BUCKET, [key], START, expected_versions={key: attacked})
+    assert report.outcomes[0].status is BatchKeyStatus.CONCURRENT_UPDATE
+    assert not report.all_succeeded
+    assert current_body(s3, key) == new_bytes
+    assert put_calls == []
+
+
+def test_lost_put_response_does_not_overwrite_a_later_edit_on_retry(s3, clock):
+    key = "notes.txt"
+    put(s3, clock, key, NOTES, 0)
+    put(s3, clock, key, encrypted(), 600)
+    new_bytes = b"legitimate new document"
+
+    class LostResponseS3(FaultyS3):
+        def put_object(self, **kwargs):
+            self.client.put_object(**kwargs)
+            clock.at(700)
+            self.client.put_object(Bucket=BUCKET, Key=key, Body=new_bytes)
+            raise s3_error("InternalError", 500, "PutObject")
+
+    report = restore_keys(LostResponseS3(s3, {}), BUCKET, [key], START, sleep=lambda _: None)
+    assert report.outcomes[0].status is BatchKeyStatus.CONCURRENT_UPDATE
+    assert report.attempts == 2
+    assert current_body(s3, key) == new_bytes
+
+
+def test_large_rollback_uses_versioned_server_side_multipart_copy(s3, clock, get_calls):
+    key = "large.pdf"
+    clean_body = b"%PDF-1.7\n" + b"z" * (9 * 1024 * 1024)
+    clean_id = put(s3, clock, key, clean_body, 0)
+    attack_id = put(s3, clock, key, encrypted(), 600)
+    parts = []
+    completes = []
+    s3.meta.events.register(
+        "provide-client-params.s3.UploadPartCopy", lambda params, **kw: parts.append(dict(params))
+    )
+    s3.meta.events.register(
+        "provide-client-params.s3.CompleteMultipartUpload",
+        lambda params, **kw: completes.append(dict(params)),
+    )
+    get_calls.clear()
+    result = restore_key(s3, BUCKET, key, START, expected_version_id=attack_id)
+    assert result.status is RestoreStatus.RESTORED
+    assert result.bytes_restored == len(clean_body)
+    assert parts and parts[0]["CopySource"]["VersionId"] == clean_id
+    assert completes[0]["IfMatch"]
+    assert all("Range" in call for call in get_calls)
+    assert current_body(s3, key) == clean_body
+
+
+def test_automatic_rollback_does_not_treat_mutable_null_target_as_identity(s3, clock, put_calls):
+    key = "notes.txt"
+    put(s3, clock, key, NOTES, 0)
+    put(s3, clock, key, encrypted(), 600)
+    put_calls.clear()
+
+    class MutableNullTarget(FaultyS3):
+        def list_object_versions(self, **kwargs):
+            page = self.client.list_object_versions(**kwargs)
+            # Model an immutable historical version and mutable null target.
+            for version in page["Versions"]:
+                if version["IsLatest"]:
+                    version["VersionId"] = "null"
+            return page
+
+    result = restore_key(MutableNullTarget(s3, {}), BUCKET, key, START, expected_version_id="null")
+    assert result.status is RestoreStatus.CONCURRENT_UPDATE
+    assert put_calls == []
+
+
+@pytest.mark.parametrize("during_copy", [True, False])
+def test_large_rollback_conflict_aborts_multipart_and_keeps_current_edit(s3, clock, during_copy):
+    key = "large.pdf"
+    put(s3, clock, key, b"%PDF-1.7\n" + b"z" * (9 * 1024 * 1024), 0)
+    attacked = put(s3, clock, key, encrypted(), 600)
+    new_bytes = b"genuine new edition"
+
+    class RacingMultipart:
+        def __getattr__(self, name):
+            return getattr(s3, name)
+
+        def upload_part_copy(self, **kwargs):
+            part = s3.upload_part_copy(**kwargs)
+            if during_copy:
+                clock.at(700)
+                s3.put_object(Bucket=BUCKET, Key=key, Body=new_bytes)
+            return part
+
+        def complete_multipart_upload(self, **kwargs):
+            assert "IfMatch" in kwargs
+            if not during_copy:
+                clock.at(700)
+                s3.put_object(Bucket=BUCKET, Key=key, Body=new_bytes)
+                # Moto does not enforce conditional multipart completion.
+                # Model the documented S3 atomic ETag precondition response.
+                assert kwargs["IfMatch"] != s3.head_object(Bucket=BUCKET, Key=key)["ETag"]
+                raise s3_error("PreconditionFailed", 412, "CompleteMultipartUpload")
+            raise AssertionError("destination recheck should abort before completion")
+
+    report = restore_keys(
+        RacingMultipart(), BUCKET, [key], START, expected_versions={key: attacked}
+    )
+    assert report.outcomes[0].status is BatchKeyStatus.CONCURRENT_UPDATE
+    assert report.unresolved_keys == (key,)
+    assert current_body(s3, key) == new_bytes
+    assert not s3.list_multipart_uploads(Bucket=BUCKET).get("Uploads")
