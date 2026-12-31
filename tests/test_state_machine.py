@@ -100,6 +100,14 @@ def _evaluate_choice_rule(rule: dict[str, Any], payload: dict[str, Any]) -> bool
         return False
     if "IsNull" in rule:
         return (current is None) is rule["IsNull"]
+    if "BooleanEquals" in rule:
+        return isinstance(current, bool) and current is rule["BooleanEquals"]
+    if "NumericEquals" in rule:
+        return (
+            isinstance(current, (int, float))
+            and not isinstance(current, bool)
+            and current == rule["NumericEquals"]
+        )
     if "NumericGreaterThan" in rule:
         return (
             isinstance(current, (int, float))
@@ -270,9 +278,24 @@ def test_check_incident_choice_routing(payload: dict[str, Any], expected: str) -
 @pytest.mark.parametrize(
     ("payload", "expected"),
     [
-        ({"rollback": {"failed_count": 0}}, "ResponseComplete"),
-        ({"rollback": {}}, "ResponseComplete"),
-        ({"rollback": {"failed_count": 2}}, "PartialResponse"),
+        (
+            {"rollback": {"failed_count": 0, "unresolved_count": 0, "all_succeeded": True}},
+            "ResponseComplete",
+        ),
+        ({"rollback": {}}, "PartialResponse"),
+        ({"rollback": {"failed_count": 0}}, "PartialResponse"),
+        (
+            {"rollback": {"failed_count": 2, "unresolved_count": 0, "all_succeeded": False}},
+            "PartialResponse",
+        ),
+        (
+            {"rollback": {"failed_count": 0, "unresolved_count": 1, "all_succeeded": False}},
+            "PartialResponse",
+        ),
+        (
+            {"rollback": {"failed_count": 0, "unresolved_count": 1, "all_succeeded": True}},
+            "PartialResponse",
+        ),
     ],
 )
 def test_check_rollback_outcome_choice_routing(payload: dict[str, Any], expected: str) -> None:

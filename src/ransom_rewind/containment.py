@@ -1,10 +1,13 @@
 """Contain a ransomware writer by adding a Deny statement to the bucket policy.
 
-When an incident fires, containment blocks the offending principal from writing
+When an incident has a verified IAM user or role, containment blocks it from writing
 more objects, deleting objects or versions, or changing the bucket's policy or
 versioning settings. Existing statements in the bucket policy are left intact,
 and each managed statement gets a deterministic ``Sid`` derived from the
-principal so adding or removing it is idempotent.
+principal so adding or removing it is idempotent. Account-only or service
+requester identities are refused before a policy is read or changed. Policy
+mutations are serialized within a process; the deployment also serializes the
+containment Lambda.
 
 LocalStack stores bucket policy Deny statements but does not enforce them on
 subsequent requests, so verification checks the stored policy document rather
@@ -15,6 +18,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -27,6 +32,7 @@ from ransom_rewind.incident import Incident
 POLICY_VERSION = "2012-10-17"
 STATEMENT_ID_PREFIX = "RansomRewindDeny"
 _SID_HEX_LENGTH = 16
+_POLICY_LOCK = threading.RLock()
 
 DEFAULT_DENY_ACTIONS: tuple[str, ...] = (
     "s3:PutObject",
@@ -41,6 +47,10 @@ DEFAULT_DENY_ACTIONS: tuple[str, ...] = (
 
 class ContainmentError(Exception):
     """Raised when an existing bucket policy cannot be parsed safely."""
+
+
+class UnresolvedPrincipalError(ContainmentError):
+    """The event does not identify a specific IAM user or role."""
 
 
 class ContainmentStatus(StrEnum):
@@ -132,6 +142,17 @@ def build_deny_statement(
     if not partition or any(ch.isspace() for ch in partition):
         raise ValueError(f"bad partition {partition!r}")
 
+    # EventBridge's requester is generally an account ID, not a writer identity.
+    # An account or root ARN would also deny unrelated users and the rollback role.
+    if not re.fullmatch(
+        rf"arn:{re.escape(partition)}:iam::[0-9]{{12}}:(?:user|role)/[^*?\s]+",
+        cleaned_principal,
+    ):
+        raise UnresolvedPrincipalError(
+            "Containment requires a verified IAM user or role ARN; "
+            "account IDs, root ARNs and service principals are not safe writer identities"
+        )
+
     return {
         "Sid": statement_id_for_principal(cleaned_principal),
         "Effect": "Deny",
@@ -208,17 +229,55 @@ def deny_writer(
     Existing statements are preserved. Running this twice for the same principal
     and actions is a no-op and returns ``ContainmentStatus.ALREADY_PRESENT``.
     """
-    statement = build_deny_statement(bucket, principal, actions=actions, partition=partition)
-    sid = str(statement["Sid"])
-    action_tuple = tuple(statement["Action"])
+    with _POLICY_LOCK:
+        statement = build_deny_statement(bucket, principal, actions=actions, partition=partition)
+        sid = str(statement["Sid"])
+        action_tuple = tuple(statement["Action"])
 
-    existing_policy = get_bucket_policy(s3_client, bucket)
-    if existing_policy is None:
-        new_policy: dict[str, Any] = {
-            "Version": POLICY_VERSION,
-            "Statement": [statement],
-        }
-        _put_policy(s3_client, bucket, new_policy)
+        existing_policy = get_bucket_policy(s3_client, bucket)
+        if existing_policy is None:
+            new_policy: dict[str, Any] = {
+                "Version": POLICY_VERSION,
+                "Statement": [statement],
+            }
+            _put_policy(s3_client, bucket, new_policy)
+            return ContainmentResult(
+                bucket=bucket,
+                principal=principal,
+                statement_id=sid,
+                status=ContainmentStatus.ADDED,
+                actions=action_tuple,
+            )
+
+        statements = _extract_statements(existing_policy, bucket)
+        for index, existing in enumerate(statements):
+            if existing.get("Sid") == sid:
+                if existing == statement:
+                    return ContainmentResult(
+                        bucket=bucket,
+                        principal=principal,
+                        statement_id=sid,
+                        status=ContainmentStatus.ALREADY_PRESENT,
+                        actions=action_tuple,
+                    )
+                updated_statements = list(statements)
+                updated_statements[index] = statement
+                updated_policy = dict(existing_policy)
+                updated_policy.setdefault("Version", POLICY_VERSION)
+                updated_policy["Statement"] = updated_statements
+                _put_policy(s3_client, bucket, updated_policy)
+                return ContainmentResult(
+                    bucket=bucket,
+                    principal=principal,
+                    statement_id=sid,
+                    status=ContainmentStatus.UPDATED,
+                    actions=action_tuple,
+                )
+
+        updated_policy = dict(existing_policy)
+        updated_policy.setdefault("Version", POLICY_VERSION)
+        updated_policy["Statement"] = [*statements, statement]
+        _put_policy(s3_client, bucket, updated_policy)
         return ContainmentResult(
             bucket=bucket,
             principal=principal,
@@ -226,43 +285,6 @@ def deny_writer(
             status=ContainmentStatus.ADDED,
             actions=action_tuple,
         )
-
-    statements = _extract_statements(existing_policy, bucket)
-    for index, existing in enumerate(statements):
-        if existing.get("Sid") == sid:
-            if existing == statement:
-                return ContainmentResult(
-                    bucket=bucket,
-                    principal=principal,
-                    statement_id=sid,
-                    status=ContainmentStatus.ALREADY_PRESENT,
-                    actions=action_tuple,
-                )
-            updated_statements = list(statements)
-            updated_statements[index] = statement
-            updated_policy = dict(existing_policy)
-            updated_policy.setdefault("Version", POLICY_VERSION)
-            updated_policy["Statement"] = updated_statements
-            _put_policy(s3_client, bucket, updated_policy)
-            return ContainmentResult(
-                bucket=bucket,
-                principal=principal,
-                statement_id=sid,
-                status=ContainmentStatus.UPDATED,
-                actions=action_tuple,
-            )
-
-    updated_policy = dict(existing_policy)
-    updated_policy.setdefault("Version", POLICY_VERSION)
-    updated_policy["Statement"] = [*statements, statement]
-    _put_policy(s3_client, bucket, updated_policy)
-    return ContainmentResult(
-        bucket=bucket,
-        principal=principal,
-        statement_id=sid,
-        status=ContainmentStatus.ADDED,
-        actions=action_tuple,
-    )
 
 
 def remove_deny(
@@ -276,49 +298,50 @@ def remove_deny(
     no statements in the policy, the bucket policy is deleted. Safe to run when
     the statement or bucket policy does not exist.
     """
-    _validate_bucket(bucket)
-    sid = statement_id_for_principal(principal)
+    with _POLICY_LOCK:
+        _validate_bucket(bucket)
+        sid = statement_id_for_principal(principal)
 
-    existing_policy = get_bucket_policy(s3_client, bucket)
-    if existing_policy is None:
-        return ContainmentResult(
-            bucket=bucket,
-            principal=principal,
-            statement_id=sid,
-            status=ContainmentStatus.NOT_PRESENT,
-        )
+        existing_policy = get_bucket_policy(s3_client, bucket)
+        if existing_policy is None:
+            return ContainmentResult(
+                bucket=bucket,
+                principal=principal,
+                statement_id=sid,
+                status=ContainmentStatus.NOT_PRESENT,
+            )
 
-    statements = _extract_statements(existing_policy, bucket)
-    remaining = [stmt for stmt in statements if stmt.get("Sid") != sid]
-    if len(remaining) == len(statements):
-        return ContainmentResult(
-            bucket=bucket,
-            principal=principal,
-            statement_id=sid,
-            status=ContainmentStatus.NOT_PRESENT,
-        )
+        statements = _extract_statements(existing_policy, bucket)
+        remaining = [stmt for stmt in statements if stmt.get("Sid") != sid]
+        if len(remaining) == len(statements):
+            return ContainmentResult(
+                bucket=bucket,
+                principal=principal,
+                statement_id=sid,
+                status=ContainmentStatus.NOT_PRESENT,
+            )
 
-    if not remaining:
-        s3_client.delete_bucket_policy(Bucket=bucket)
+        if not remaining:
+            s3_client.delete_bucket_policy(Bucket=bucket)
+            return ContainmentResult(
+                bucket=bucket,
+                principal=principal,
+                statement_id=sid,
+                status=ContainmentStatus.REMOVED,
+                policy_deleted=True,
+            )
+
+        updated_policy = dict(existing_policy)
+        updated_policy.setdefault("Version", POLICY_VERSION)
+        updated_policy["Statement"] = remaining
+        _put_policy(s3_client, bucket, updated_policy)
         return ContainmentResult(
             bucket=bucket,
             principal=principal,
             statement_id=sid,
             status=ContainmentStatus.REMOVED,
-            policy_deleted=True,
+            policy_deleted=False,
         )
-
-    updated_policy = dict(existing_policy)
-    updated_policy.setdefault("Version", POLICY_VERSION)
-    updated_policy["Statement"] = remaining
-    _put_policy(s3_client, bucket, updated_policy)
-    return ContainmentResult(
-        bucket=bucket,
-        principal=principal,
-        statement_id=sid,
-        status=ContainmentStatus.REMOVED,
-        policy_deleted=False,
-    )
 
 
 def list_deny_statements(s3_client: Any, bucket: str) -> list[dict[str, Any]]:

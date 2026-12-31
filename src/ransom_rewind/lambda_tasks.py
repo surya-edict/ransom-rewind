@@ -9,8 +9,8 @@ functions after detection:
 * `rollback_handler` receives `{"incident": {...}, "containment": {...}}`
   from `RollbackObjects`. It restores every affected key in every affected
   bucket to its newest clean version written before `incident.started_at`.
-  The return value has a top-level `failed_count`, which the
-  `CheckRollbackOutcome` choice state reads.
+  The return value includes failed and unresolved counts and an explicit
+  all_succeeded flag, which CheckRollbackOutcome reads.
 
 The detection step uses `ransom_rewind.handler.lambda_handler` directly.
 """
@@ -19,19 +19,24 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import re
 from collections.abc import Mapping
+from dataclasses import replace
 from datetime import datetime
 from typing import Any
 
 import boto3
 
-from ransom_rewind.containment import contain_incident
+from ransom_rewind.containment import UnresolvedPrincipalError, contain_incident
 from ransom_rewind.incident import Incident, ObjectRef
 from ransom_rewind.rollback import restore_keys
 
 logger = logging.getLogger(__name__)
 
 _s3_client: Any = None
+DEMO_ACCOUNT = "000000000000"
+DEMO_WRITER_ARN = f"arn:aws:iam::{DEMO_ACCOUNT}:role/ransom-rewind-demo-writer"
 
 
 class IncidentPayloadError(ValueError):
@@ -112,10 +117,19 @@ def _incident_from_event(event: Any) -> Incident:
 def contain_handler(event: Mapping[str, Any], context: object = None) -> dict[str, Any]:
     """Block the incident's principal on every affected bucket."""
     incident = _incident_from_event(event)
+    # The emulator only reports its synthetic account. In an explicitly
+    # isolated demo, demonstrate a scoped policy using a synthetic role ARN.
+    # Never turn an actual account ID into an automatic production Deny.
+    requester = incident.principal
+    if os.environ.get("RANSOM_REWIND_LOCAL_DEMO") == "true":
+        if incident.account != DEMO_ACCOUNT or not re.fullmatch(r"[0-9]{12}", requester):
+            raise UnresolvedPrincipalError("Local demo mode requires the synthetic account")
+        incident = replace(incident, principal=DEMO_WRITER_ARN)
     results = contain_incident(_client(), incident)
     payload = {
         "incident_id": incident.incident_id,
         "principal": incident.principal,
+        "requester": requester,
         "buckets": list(incident.buckets),
         "results": [result.to_dict() for result in results],
     }
@@ -137,15 +151,17 @@ def rollback_handler(event: Mapping[str, Any], context: object = None) -> dict[s
         for bucket in incident.buckets
     ]
     failed_count = sum(report.failed for report in reports)
+    unresolved_count = sum(report.unresolved for report in reports)
     payload = {
         "incident_id": incident.incident_id,
         "buckets": list(incident.buckets),
         "restored_count": sum(report.restored for report in reports),
         "failed_count": failed_count,
-        "all_succeeded": failed_count == 0,
+        "unresolved_count": unresolved_count,
+        "all_succeeded": failed_count == 0 and unresolved_count == 0,
         "reports": [report.to_dict() for report in reports],
     }
-    if failed_count:
+    if failed_count or unresolved_count:
         logger.warning(json.dumps({k: v for k, v in payload.items() if k != "reports"}))
     else:
         logger.info(json.dumps({k: v for k, v in payload.items() if k != "reports"}))

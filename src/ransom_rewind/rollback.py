@@ -18,13 +18,13 @@ like this:
 3. Walk the versions in that order. A version whose ``LastModified`` is at or
    after ``started_at`` belongs to the incident and is skipped. The others are
    read with a ranged GET and scored, and the first one that is not suspicious
-   is the answer.
+   is the answer, without crossing the last pre-incident deletion boundary.
 
 Restoring a key works like this:
 
-1. If the key currently ends in a delete marker that was written before
-   ``started_at``, the file was already deleted before the incident. It is left
-   deleted rather than brought back.
+1. If the latest pre-incident state was deleted, do not resurrect older data.
+   A currently deleted key stays deleted; a live re-created key is left
+   untouched and reported unresolved for operator review.
 2. Otherwise ``find_clean_version`` runs on the listing. If there is no clean
    version, nothing is written or deleted.
 3. If the key is already at the clean version (either untouched, or already
@@ -177,6 +177,7 @@ class Outcome(StrEnum):
     """What the search decided about one version."""
 
     AFTER_START = "after_start"
+    BEFORE_DELETE = "before_delete"
     SUSPICIOUS = "suspicious"
     CLEAN = "clean"
     MISSING = "missing"
@@ -254,6 +255,7 @@ class RestoreStatus(StrEnum):
     ALREADY_CLEAN = "already_clean"
     # The key ended in a delete marker written before the incident started.
     ALREADY_DELETED = "already_deleted"
+    PREVIOUSLY_DELETED = "previously_deleted"
     # No version before the incident scored clean, or the key has no content versions.
     NO_CLEAN_VERSION = "no_clean_version"
     # The chosen clean version disappeared before it could be read in full.
@@ -381,6 +383,18 @@ def _check_latest(history: VersionHistory) -> None:
         raise VersionHistoryError(f"the current version of {where} is not listed first")
 
 
+def _preincident_delete_boundary(history: VersionHistory, started_at: datetime) -> datetime | None:
+    """Most recent delete marker before the incident, even if no longer current."""
+    return max(
+        (
+            marker.last_modified
+            for marker in history.delete_markers
+            if marker.last_modified < started_at
+        ),
+        default=None,
+    )
+
+
 def _find_clean_in_history(
     s3: S3VersionsClient,
     history: VersionHistory,
@@ -389,10 +403,17 @@ def _find_clean_in_history(
 ) -> CleanVersionResult:
     checks: list[VersionCheck] = []
     found: ObjectVersion | None = None
+    # Never cross a pre-incident deletion into an earlier incarnation of a key.
+    boundary = _preincident_delete_boundary(history, started_at)
     for version in history.versions:
         if version.last_modified >= started_at:
             checks.append(
                 VersionCheck(version.version_id, version.last_modified, Outcome.AFTER_START)
+            )
+            continue
+        if boundary is not None and version.last_modified <= boundary:
+            checks.append(
+                VersionCheck(version.version_id, version.last_modified, Outcome.BEFORE_DELETE)
             )
             continue
         try:
@@ -517,14 +538,30 @@ def restore_key(
     cfg = config or DetectorConfig()
     history = list_versions(s3, bucket, key, page_size=page_size)
 
-    # A key that was already deleted before the incident should stay deleted.
-    latest_marker = history.latest_delete_marker
-    if latest_marker is not None and latest_marker.last_modified < started_at:
+    # Recover the pre-incident state, not merely the currently latest marker.
+    # A tie at S3's timestamp precision is ambiguous; do not resurrect older data.
+    boundary = _preincident_delete_boundary(history, started_at)
+    newest_before = max(
+        (
+            version.last_modified
+            for version in history.versions
+            if version.last_modified < started_at
+        ),
+        default=None,
+    )
+    if boundary is not None and (newest_before is None or boundary >= newest_before):
+        # A live re-created key requires operator review. Do not delete a
+        # possibly legitimate newer write or resurrect the pre-deletion data.
+        status = (
+            RestoreStatus.ALREADY_DELETED
+            if history.latest_is_delete_marker
+            else RestoreStatus.PREVIOUSLY_DELETED
+        )
         return RestoreResult(
             bucket=bucket,
             key=key,
             started_at=started_at,
-            status=RestoreStatus.ALREADY_DELETED,
+            status=status,
             source_version_id=None,
             new_version_id=None,
             bytes_restored=None,
@@ -671,6 +708,7 @@ class BatchKeyStatus(StrEnum):
     RESTORED = "restored"
     ALREADY_CLEAN = "already_clean"
     ALREADY_DELETED = "already_deleted"
+    PREVIOUSLY_DELETED = "previously_deleted"
     NO_CLEAN_VERSION = "no_clean_version"
     SOURCE_MISSING = "source_missing"
     # Every attempt raised an error, and the error is recorded on the outcome.
@@ -761,6 +799,19 @@ class BatchRestoreReport:
         return self.count(BatchKeyStatus.FAILED)
 
     @property
+    def unresolved(self) -> int:
+        return len(self.unresolved_keys)
+
+    @property
+    def unresolved_keys(self) -> tuple[str, ...]:
+        statuses = {
+            BatchKeyStatus.NO_CLEAN_VERSION,
+            BatchKeyStatus.SOURCE_MISSING,
+            BatchKeyStatus.PREVIOUSLY_DELETED,
+        }
+        return tuple(outcome.key for outcome in self.outcomes if outcome.status in statuses)
+
+    @property
     def failed_keys(self) -> tuple[str, ...]:
         """The keys that failed, in batch order, ready to pass to a new run."""
         return tuple(o.key for o in self.outcomes if o.status is BatchKeyStatus.FAILED)
@@ -776,7 +827,7 @@ class BatchRestoreReport:
 
     @property
     def all_succeeded(self) -> bool:
-        return self.failed == 0
+        return self.failed == 0 and self.unresolved == 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -790,6 +841,8 @@ class BatchRestoreReport:
             "source_missing": self.source_missing,
             "failed": self.failed,
             "failed_keys": list(self.failed_keys),
+            "unresolved": self.unresolved,
+            "unresolved_keys": list(self.unresolved_keys),
             "duplicates_skipped": self.duplicates_skipped,
             "attempts": self.attempts,
             "retries": self.retries,

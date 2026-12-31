@@ -11,8 +11,13 @@ import boto3
 import pytest
 from moto import mock_aws
 
-from ransom_rewind.containment import get_bucket_policy, list_deny_statements
+from ransom_rewind.containment import (
+    UnresolvedPrincipalError,
+    get_bucket_policy,
+    list_deny_statements,
+)
 from ransom_rewind.lambda_tasks import (
+    DEMO_WRITER_ARN,
     IncidentPayloadError,
     contain_handler,
     incident_from_dict,
@@ -149,3 +154,42 @@ def test_rollback_handler_restores_clean_versions_and_reports_failed_count(
     again = rollback_handler({"incident": _incident(keys, incident_start)})
     assert again["failed_count"] == 0
     json.dumps(again)
+
+
+def test_containment_account_only_fails_closed(s3: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("RANSOM_REWIND_LOCAL_DEMO", raising=False)
+    raw = _incident(["a.txt"], T0)
+    raw["principal"] = raw["account"]
+    with pytest.raises(UnresolvedPrincipalError):
+        contain_handler({"incident": raw})
+    assert get_bucket_policy(s3, BUCKET) is None
+
+
+def test_demo_uses_only_synthetic_role(s3: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("RANSOM_REWIND_LOCAL_DEMO", "true")
+    raw = _incident(["a.txt"], T0)
+    # LocalStack event fixtures have a zero owner account and a nonzero requester.
+    raw["principal"] = "074255357339"
+    raw["account"] = "000000000000"
+    result = contain_handler({"incident": raw})
+    assert result["principal"] == DEMO_WRITER_ARN
+    assert result["requester"] == "074255357339"
+    assert list_deny_statements(s3, BUCKET)[0]["Principal"] == {"AWS": DEMO_WRITER_ARN}
+
+
+def test_demo_mode_does_not_allow_real_account(s3: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("RANSOM_REWIND_LOCAL_DEMO", "true")
+    raw = _incident(["a.txt"], T0)
+    raw["principal"] = raw["account"]
+    with pytest.raises(UnresolvedPrincipalError):
+        contain_handler({"incident": raw})
+    assert get_bucket_policy(s3, BUCKET) is None
+
+
+def test_rollback_handler_reports_unresolved_key_as_incomplete(s3: Any) -> None:
+    result = rollback_handler({"incident": _incident(["missing.txt"], T0)})
+    assert result["restored_count"] == 0
+    assert result["failed_count"] == 0
+    assert result["unresolved_count"] == 1
+    assert result["all_succeeded"] is False
+    assert result["reports"][0]["unresolved_keys"] == ["missing.txt"]

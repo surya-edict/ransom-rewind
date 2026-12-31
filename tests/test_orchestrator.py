@@ -439,8 +439,9 @@ def test_edge_cases_no_clean_version_and_delete_marker(aws, clock: Clock):
         sleep=lambda _: None,
     )
 
-    assert second.status is ResponseStatus.RESPONDED
-    assert second.all_succeeded is True
+    assert second.status is ResponseStatus.PARTIAL
+    assert second.all_succeeded is False
+    assert second.unresolved_count == 1
     report = second.rollback[0]
     assert report.restored == 1
     assert report.no_clean_version == 1

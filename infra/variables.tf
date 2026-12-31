@@ -70,3 +70,9 @@ variable "verification_sample_size" {
     error_message = "verification_sample_size must be a whole number of at least 1."
   }
 }
+
+variable "localstack_demo" {
+  description = "Allow only the isolated synthetic LocalStack account to demonstrate a scoped synthetic writer Deny. Never enable for AWS."
+  type        = bool
+  default     = false
+}

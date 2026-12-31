@@ -55,13 +55,25 @@ resource "aws_lambda_function" "response" {
   timeout       = each.value.timeout
   memory_size   = var.lambda_memory_mb
 
+  # S3 bucket policy updates are read/modify/write with no conditional PUT.
+  # Serialize this deployment's policy writer across Lambda environments.
+  reserved_concurrent_executions = each.key == "contain" ? 1 : -1
+
   filename         = data.archive_file.lambda.output_path
   source_code_hash = data.archive_file.lambda.output_base64sha256
 
   environment {
-    variables = each.key == "detect" ? {
-      BURST_TABLE = aws_dynamodb_table.burst_state.name
-    } : {}
+    variables = merge(
+      each.key == "detect" ? { BURST_TABLE = aws_dynamodb_table.burst_state.name } : {},
+      each.key == "contain" && var.localstack_demo ? { RANSOM_REWIND_LOCAL_DEMO = "true" } : {},
+    )
+  }
+
+  lifecycle {
+    precondition {
+      condition     = !var.localstack_demo || data.aws_caller_identity.current.account_id == "000000000000"
+      error_message = "localstack_demo requires the isolated LocalStack synthetic account."
+    }
   }
 
   depends_on = [

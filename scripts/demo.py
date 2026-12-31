@@ -335,6 +335,8 @@ class Demo:
                 f"name_prefix={CONTAINER}",
                 "-var",
                 f"bucket_name={BUCKET}",
+                "-var",
+                "localstack_demo=true",
             ],
             cwd=infra,
         )
@@ -611,13 +613,21 @@ class Demo:
         with self.stage("Contain writer") as timing:
             contained = self.wait_state(found["arn"], "ContainWriter")
             statements = list_deny_statements(self.s3, BUCKET)
-            expected_sid = statement_id_for_principal(incident["principal"])
+            # This is demonstration evidence, not attribution of a real writer.
+            demo_principal = "arn:aws:iam::000000000000:role/ransom-rewind-demo-writer"
+            applied = contained["output"]["containment"]
+            if (
+                applied["principal"] != demo_principal
+                or applied["requester"] != incident["principal"]
+            ):
+                raise DemoError("expected the isolated synthetic writer policy")
+            expected_sid = statement_id_for_principal(demo_principal)
             matches = [
                 statement
                 for statement in statements
                 if statement.get("Sid") == expected_sid
                 and statement.get("Effect") == "Deny"
-                and statement.get("Principal") == {"AWS": incident["principal"]}
+                and statement.get("Principal") == {"AWS": demo_principal}
             ]
             if len(matches) != 1:
                 raise DemoError("the bucket policy does not contain the expected Deny statement")
@@ -625,12 +635,12 @@ class Demo:
             self.say("        bucket policy:")
             for line in json.dumps(matches[0], indent=2).splitlines():
                 self.say(f"        {line}")
-            self.say("        LocalStack stores the Deny statement but does not enforce it")
+            self.say("        Synthetic writer role; LocalStack records but does not enforce Deny")
 
         with self.stage("Roll back objects") as timing:
             rolled = self.wait_state(found["arn"], "RollbackObjects")
             report = rolled["output"]["rollback"]
-            if report.get("failed_count") or report.get("restored_count") != target_count:
+            if not report.get("all_succeeded") or report.get("restored_count") != target_count:
                 raise DemoError(
                     f"rollback did not restore every file: restored "
                     f"{report.get('restored_count')}, failed {report.get('failed_count')}"

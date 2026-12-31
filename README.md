@@ -2,8 +2,8 @@
 
 [![ci](https://github.com/surya-edict/ransom-rewind/actions/workflows/ci.yml/badge.svg)](https://github.com/surya-edict/ransom-rewind/actions/workflows/ci.yml)
 
-Ransom-Rewind watches an S3 bucket for ransomware-style writes, blocks the
-writer, and rolls the affected objects back to their last clean version. A
+Ransom-Rewind watches an S3 bucket for ransomware-style writes and is designed
+to block an identified writer and roll affected objects back to their last clean version. A
 nightly check then restores a sample of objects to prove the rollback works and
 records how long it took.
 
@@ -21,7 +21,11 @@ the infrastructure, the nightly verification records RTO and RPO in
 DynamoDB, and a status page shows the latest verification run. The [status](#status) table below shows
 what exists. The demo runs on [LocalStack](https://www.localstack.cloud/), a
 local AWS emulator, so no AWS account is needed. The Terraform is plain AWS
-configuration, so the same files deploy to a real AWS account.
+configuration, so the same files deploy to a real AWS account. **Important:** a
+standard AWS S3 EventBridge notification identifies only an account or service.
+Automatic containment is intentionally disabled for that ambiguous identity;
+trusted IAM writer attribution is still needed for a complete AWS response.
+The LocalStack demo demonstrates a synthetic role policy, not real enforcement.
 
 ## The problem
 
@@ -260,7 +264,7 @@ suspicious result logs a warning that writes are not being counted.
 ## Containment
 
 When an incident fires, [`src/ransom_rewind/containment.py`](src/ransom_rewind/containment.py)
-blocks the offending principal at the bucket policy level before rollback starts.
+blocks a verified IAM user or role at the bucket policy level before rollback starts.
 
 - `deny_writer` adds an explicit `Deny` statement for the principal covering
   write, delete, version-deletion and bucket-tampering actions
@@ -274,8 +278,18 @@ blocks the offending principal at the bucket policy level before rollback starts
   policy; if the action list changes, the statement is updated in place.
 - Existing statements and top-level policy fields are preserved, including
   policies whose `Statement` field is a single JSON object rather than a list.
-  Wildcard principals (`*`) are rejected so containment cannot lock out the
-  response path.
+  Wildcards, bare AWS account IDs, account root ARNs and service principals are
+  rejected. [AWS S3 EventBridge events](https://docs.aws.amazon.com/AmazonS3/latest/userguide/ev-events.html)
+  identify the requester by account ID or AWS service, not a verified writer IAM
+  user or role. With only that identity, the production response fails safely at
+  containment without changing the bucket policy or starting rollback. Automatic
+  AWS containment needs trusted identity attribution (for example, correlation
+  with CloudTrail S3 data events), which this project does not yet implement.
+  A verified IAM user/role ARN may be supplied to the incident response separately.
+- Policy mutations are serialized inside one process. Terraform reserves one
+  concurrent execution for the containment Lambda to serialize the deployed
+  writer across Lambda environments. Avoid concurrent external edits to the
+  same S3 bucket policy; S3 does not provide a conditional policy update.
 - `remove_deny` removes only that principal's managed statement. If no
   statements remain, it deletes the bucket policy rather than writing an empty
   statement list. Running it when no policy or statement exists is a safe no-op
@@ -284,8 +298,10 @@ blocks the offending principal at the bucket policy level before rollback starts
   bucket, and `contain_incident` applies `deny_writer` across every bucket in
   an `Incident`.
 
-LocalStack stores the bucket policy Deny statement but does not enforce it, so
-the tests verify the stored policy document directly.
+LocalStack stores the bucket policy Deny statement but does not enforce it.
+The explicit `localstack_demo=true` mode is restricted to the synthetic account
+`000000000000` and demonstrates a scoped synthetic writer role policy, not
+real writer attribution or enforcement. The mode is off by default.
 
 ## Rollback
 
@@ -334,7 +350,11 @@ Details:
   `started_at`, writing the clean version back makes the key live again and
   sets `replaced_delete_marker`. If the latest delete marker was written
   before `started_at`, the key was already deleted before the incident and is
-  left deleted (`already_deleted`).
+  left deleted (`already_deleted`). If a pre-incident delete marker is the last
+  pre-incident state but the key is currently live, the key is left untouched
+  and reported as `previously_deleted` for operator review. The clean-version
+  search never crosses the most recent pre-incident delete marker into an older
+  incarnation of the key, including an ambiguous equal timestamp.
 - Keys with no clean version (`no_clean_version`, `none_before_incident`, or
   `no_versions`) are left untouched and reported as `no_clean_version`.
 - If the current version is already the clean version, or matches its size and
@@ -365,8 +385,10 @@ incident, and returns a `BatchRestoreReport`:
   of that key, and the counts so far for every status.
 - The report gives `total`, `restored`, `already_clean`, `stayed_deleted`,
   `no_clean_version`, `source_missing` and `failed`, the per-key outcomes, the
-  number of attempts and retries, and the duration. `failed_keys` lists the
-  keys that failed, so a later run can restore just those keys.
+  number of attempts and retries, and the duration. `failed_keys` lists keys
+  that raised errors; `unresolved_keys` lists missing clean/source versions
+  and previously deleted keys needing review. Neither unresolved nor failed
+  keys count as successful rollback.
 
 ## Orchestration
 
@@ -382,9 +404,9 @@ Step Functions:
 - `respond_to_incident` takes an already-raised `Incident` and runs
   containment across every affected bucket first, then restores the affected
   keys in each bucket with `restore_keys`.
-- If every key finishes without error, the status is `responded`; if any key
-  fails rollback, the status is `partial` while the other keys and containment
-  still complete. Both `OrchestrationResult` and `IncidentResponse` expose
+- Only when every key is restored, already clean, or already deleted is the
+  status `responded`. Failed or unresolved keys produce `partial` while the
+  other keys and containment still complete. Both `OrchestrationResult` and `IncidentResponse` expose
   `to_dict()` for JSON logging or downstream consumers.
 
 ## Step Functions
@@ -398,13 +420,13 @@ incident response workflow in Amazon States Language:
   `ContainWriter`; clean, ignored, skipped, and below-threshold events end at
   `NoIncident`.
 - `ContainWriter` invokes the containment Lambda with `$.detection.incident`
-  and stores the result at `$.containment`, so the writer is blocked before
-  rollback starts.
+  and stores the result at `$.containment`. If the writer is not specifically
+  identified, containment fails safely and rollback does not start.
 - `RollbackObjects` invokes the rollback Lambda with `$.detection.incident`
   and `$.containment`, storing the summary at `$.rollback`.
-- `CheckRollbackOutcome` ends at `ResponseComplete` when `failed_count` is
-  zero (or absent), and fails at `PartialResponse` (`PartialRollback`) when
-  one or more keys fail to roll back.
+- `CheckRollbackOutcome` ends at `ResponseComplete` only when
+  `all_succeeded` is true and both `failed_count` and `unresolved_count` are
+  explicitly zero; otherwise it fails at `PartialResponse` (`PartialRollback`).
 
 `DetectObject` also retries `BurstStateConflict` up to three times, with
 full jitter starting at one second. That error means the suspicious write
@@ -413,7 +435,8 @@ was not recorded, so retrying it does not count the write twice.
 Each Lambda task retries transient service errors
 (`Lambda.ServiceException`, `Lambda.AWSLambdaException`,
 `Lambda.SdkClientException`, `Lambda.TooManyRequestsException`) up to three
-times with exponential backoff (`IntervalSeconds: 2`, `BackoffRate: 2.0`),
+times (six for the serialized containment writer) with exponential backoff
+(`IntervalSeconds: 2`, `BackoffRate: 2.0`),
 and catches `States.ALL` to save the error at `$.error` and transition to
 `DetectionFailed`, `ContainmentFailed`, or `RollbackFailed`.
 
@@ -527,8 +550,8 @@ terraform -chdir=infra validate
 # Apply and destroy on LocalStack (after sourcing env.sh)
 cd infra
 tflocal init
-tflocal apply
-tflocal destroy
+tflocal apply -var='localstack_demo=true'
+tflocal destroy -var='localstack_demo=true'
 ```
 
 [`infra/verification.tf`](infra/verification.tf) adds the nightly restore
@@ -680,7 +703,7 @@ attribute name.
 
 The demo runs on LocalStack 4.14.0 and needs no AWS account. The Terraform
 configuration is plain AWS, so the same Terraform deploys to a real AWS
-account with `terraform`. Install the requirements from
+account with `terraform`; production automatic writer attribution is not yet implemented. Install the requirements from
 [docs/local-setup.md](docs/local-setup.md), activate a virtual environment
 with the development dependencies, and run:
 
@@ -692,7 +715,7 @@ make demo
 `ransom-rewind-demo`, applies the Terraform configuration, uploads ten text,
 CSV and PDF files plus one control file, and runs the simulator on the ten
 files. It follows the Step Functions executions that EventBridge starts,
-checks the Deny statement in the bucket policy, and compares the SHA-256 hash
+checks the synthetic writer role Deny statement in the bucket policy, and compares the SHA-256 hash
 of every restored file with the original. Finally it invokes the verification
 Lambda and checks that the status page returns the recorded run.
 
