@@ -45,7 +45,13 @@ def test_provider_pinned_to_aws_5_and_stays_plain() -> None:
     assert 'version = "~> 5.100"' in versions
 
     all_tf = "\n".join(tf.values()).lower()
-    for forbidden in ("localhost:4566", "localstack", "s3_use_path_style", "skip_credentials"):
+    for forbidden in (
+        "localhost:4566",
+        "http://localstack",
+        "localstack.cloud",
+        "s3_use_path_style",
+        "skip_credentials",
+    ):
         assert forbidden not in all_tf, f"Found {forbidden!r} in Terraform files"
     assert not re.search(r"\bendpoints\s*\{", all_tf)
 
@@ -260,3 +266,13 @@ def test_verification_role_cannot_write_to_the_watched_bucket() -> None:
     assert verify.count("s3:DeleteObject") == 1
     scratch_writes = verify[verify.index('"ManageScratchCopies"') :]
     assert "s3:PutObject" in scratch_writes and "s3:DeleteObject" in scratch_writes
+
+
+def test_containment_policy_writer_serialized_and_demo_opt_in() -> None:
+    files = _read_tf_files()
+    function = _extract_block(files["lambda.tf"], 'resource "aws_lambda_function" "response"')
+    assert 'reserved_concurrent_executions = each.key == "contain" ? 1 : -1' in function
+    assert 'RANSOM_REWIND_LOCAL_DEMO = "true"' in function
+    assert 'data.aws_caller_identity.current.account_id == "000000000000"' in function
+    demo = _extract_block(files["variables.tf"], 'variable "localstack_demo"')
+    assert "default     = false" in demo

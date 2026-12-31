@@ -273,7 +273,9 @@ def test_delete_markers_between_versions_are_never_chosen(s3, clock):
 
     result = find_clean_version(s3, BUCKET, "report.pdf", START)
 
-    assert result.version_id == first
+    assert result.version_id is None
+    assert result.status is CleanVersionStatus.NO_CLEAN_VERSION
+    assert any(c.version_id == first and c.outcome is Outcome.BEFORE_DELETE for c in result.checks)
     assert len(result.history.delete_markers) == 2
     assert not result.history.latest_is_delete_marker
     assert all(
@@ -310,6 +312,7 @@ def test_longer_keys_with_the_same_prefix_are_ignored(s3, clock):
 def test_follows_every_page_of_the_listing(s3, clock):
     ids = [put(s3, clock, "notes.txt", NOTES + f"edit {i}\n".encode(), i) for i in range(7)]
     markers = [delete(s3, clock, "notes.txt", 100 + i) for i in range(2)]
+    clean = put(s3, clock, "notes.txt", NOTES, 200)
     attacked = [put(s3, clock, "notes.txt", encrypted(seed=i), 600 + i) for i in range(4)]
     put(s3, clock, "notes.txt.bak", NOTES, 0)
 
@@ -319,13 +322,13 @@ def test_follows_every_page_of_the_listing(s3, clock):
     )
     history = list_versions(s3, BUCKET, "notes.txt", page_size=2)
 
-    assert [v.version_id for v in history.versions] == attacked[::-1] + ids[::-1]
+    assert [v.version_id for v in history.versions] == attacked[::-1] + [clean] + ids[::-1]
     assert [m.version_id for m in history.delete_markers] == markers[::-1]
     assert len(pages) >= 6
     assert all(page["MaxKeys"] == 2 for page in pages)
 
     result = find_clean_version(s3, BUCKET, "notes.txt", START, page_size=3)
-    assert result.version_id == ids[-1]
+    assert result.version_id == clean
 
 
 def test_unversioned_bucket_has_one_null_version(s3, clock):
@@ -676,8 +679,9 @@ def test_restore_retry_is_idempotent_and_does_not_write_a_duplicate_version(s3, 
     assert len(list_versions(s3, BUCKET, "report.pdf").versions) == 3
 
 
+@pytest.mark.parametrize("batch", [False, True])
 def test_restore_reports_source_missing_if_clean_version_vanishes_before_full_read(
-    s3, clock, put_calls
+    s3, clock, put_calls, batch
 ):
     clean_id = put(s3, clock, "notes.txt", NOTES, 0)
     put(s3, clock, "notes.txt", encrypted(), 600)
@@ -689,7 +693,15 @@ def test_restore_reports_source_missing_if_clean_version_vanishes_before_full_re
             s3.delete_object(Bucket=BUCKET, Key="notes.txt", VersionId=clean_id)
 
     s3.meta.events.register("provide-client-params.s3.GetObject", drop_on_full_read)
-    result = restore_key(s3, BUCKET, "notes.txt", START)
+    if batch:
+        report = restore_keys(s3, BUCKET, ["notes.txt"], START)
+        assert report.failed == 0
+        assert report.unresolved_keys == ("notes.txt",)
+        assert not report.all_succeeded
+        result = report.outcomes[0].result
+        assert result is not None
+    else:
+        result = restore_key(s3, BUCKET, "notes.txt", START)
 
     assert result.status is RestoreStatus.SOURCE_MISSING
     assert result.source_version_id == clean_id
@@ -875,7 +887,8 @@ def test_batch_restores_a_hundred_keys(s3, clock, put_calls):
     assert report.source_missing == 0
     assert report.failed == 0
     assert report.failed_keys == ()
-    assert report.all_succeeded
+    assert not report.all_succeeded
+    assert report.unresolved == 5
     assert report.duplicates_skipped == 0
     assert report.attempts == 100
     assert report.retries == 0
@@ -1226,3 +1239,31 @@ def test_batch_report_to_dict(s3, clock):
     assert payload["outcomes"][0]["result"]["status"] == "restored"
     assert payload["outcomes"][2]["result"] is None
     assert payload["outcomes"][2]["error_code"] == "AccessDenied"
+
+
+def test_rollback_does_not_resurrect_a_preincident_deleted_key_recreated_later(
+    s3, clock, put_calls
+):
+    put(s3, clock, "old.txt", NOTES, 0)
+    delete(s3, clock, "old.txt", 60)
+    put(s3, clock, "old.txt", b"new live content", 600)
+    put_calls.clear()
+
+    report = restore_keys(s3, BUCKET, ["old.txt"], START)
+    assert report.outcomes[0].status is BatchKeyStatus.PREVIOUSLY_DELETED
+    assert report.unresolved_keys == ("old.txt",)
+    assert not report.all_succeeded
+    assert put_calls == []
+    assert current_body(s3, "old.txt") == b"new live content"
+
+
+def test_rollback_does_not_cross_delete_marker_to_older_incarnation(s3, clock, put_calls):
+    put(s3, clock, "old.txt", NOTES, 0)
+    delete(s3, clock, "old.txt", 60)
+    put(s3, clock, "old.txt", encrypted(), 120)
+    put(s3, clock, "old.txt", encrypted(seed=2), 600)
+    put_calls.clear()
+
+    result = restore_key(s3, BUCKET, "old.txt", START)
+    assert result.status is RestoreStatus.NO_CLEAN_VERSION
+    assert put_calls == []

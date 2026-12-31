@@ -90,8 +90,12 @@ class IncidentResponse:
         return sum(report.failed for report in self.rollback)
 
     @property
+    def unresolved_count(self) -> int:
+        return sum(report.unresolved for report in self.rollback)
+
+    @property
     def all_succeeded(self) -> bool:
-        return self.failed_count == 0
+        return self.failed_count == 0 and self.unresolved_count == 0
 
     @property
     def status(self) -> ResponseStatus:
@@ -105,6 +109,7 @@ class IncidentResponse:
             "rollback": [report.to_dict() for report in self.rollback],
             "restored_count": self.restored_count,
             "failed_count": self.failed_count,
+            "unresolved_count": self.unresolved_count,
             "all_succeeded": self.all_succeeded,
             "duration_seconds": round(self.duration_seconds, 6),
         }
@@ -134,8 +139,12 @@ class OrchestrationResult:
         return sum(report.failed for report in self.rollback)
 
     @property
+    def unresolved_count(self) -> int:
+        return sum(report.unresolved for report in self.rollback)
+
+    @property
     def all_succeeded(self) -> bool:
-        return self.failed_count == 0
+        return self.failed_count == 0 and self.unresolved_count == 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -147,6 +156,7 @@ class OrchestrationResult:
             "rollback": [report.to_dict() for report in self.rollback],
             "restored_count": self.restored_count,
             "failed_count": self.failed_count,
+            "unresolved_count": self.unresolved_count,
             "all_succeeded": self.all_succeeded,
             "duration_seconds": round(self.duration_seconds, 6),
         }
@@ -211,10 +221,11 @@ def respond_to_incident(
         )
     else:
         logger.warning(
-            "Partially responded to incident %s: restored %d key(s), %d failed",
+            "Partially responded to incident %s: restored %d key(s), %d failed, %d unresolved",
             incident.incident_id,
             response.restored_count,
             response.failed_count,
+            response.unresolved_count,
         )
     return response
 

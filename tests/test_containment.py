@@ -1,4 +1,7 @@
 import json
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 
 import boto3
@@ -12,6 +15,7 @@ from ransom_rewind.containment import (
     STATEMENT_ID_PREFIX,
     ContainmentError,
     ContainmentStatus,
+    UnresolvedPrincipalError,
     build_deny_statement,
     contain_incident,
     deny_writer,
@@ -77,9 +81,10 @@ class TestStatementHelpers:
             f"arn:aws:s3:::{BUCKET}/*",
         ]
 
-    def test_build_deny_statement_supports_account_id_and_custom_partition(self):
-        stmt = build_deny_statement(BUCKET, LOCALSTACK_REQUESTER, partition="aws-us-gov")
-        assert stmt["Principal"] == {"AWS": LOCALSTACK_REQUESTER}
+    def test_build_deny_statement_supports_verified_role_and_custom_partition(self):
+        role = "arn:aws-us-gov:iam::111122223333:role/writer"
+        stmt = build_deny_statement(BUCKET, role, partition="aws-us-gov")
+        assert stmt["Principal"] == {"AWS": role}
         assert stmt["Resource"] == [
             f"arn:aws-us-gov:s3:::{BUCKET}",
             f"arn:aws-us-gov:s3:::{BUCKET}/*",
@@ -339,3 +344,48 @@ class TestInspectionAndIncident:
 
         with pytest.raises(ContainmentError):
             deny_writer(BadStatementS3(), BUCKET, ATTACKER)
+
+
+@pytest.mark.parametrize(
+    "principal",
+    [
+        LOCALSTACK_REQUESTER,
+        "111122223333",
+        "arn:aws:iam::111122223333:root",
+        "s3.amazonaws.com",
+        "arn:aws:iam::111122223333:role/*",
+    ],
+)
+def test_unresolved_identity_cannot_change_bucket_policy(s3, principal):
+    with pytest.raises(UnresolvedPrincipalError):
+        deny_writer(s3, BUCKET, principal)
+    assert get_bucket_policy(s3, BUCKET) is None
+
+
+def test_concurrent_policy_updates_preserve_both_writers():
+    class SlowPolicyStore:
+        def __init__(self):
+            self.policy = {"Version": "2012-10-17", "Statement": []}
+
+        def get_bucket_policy(self, **kwargs):
+            snapshot = json.dumps(self.policy)
+            time.sleep(0.03)
+            return {"Policy": snapshot}
+
+        def put_bucket_policy(self, **kwargs):
+            self.policy = json.loads(kwargs["Policy"])
+
+    store = SlowPolicyStore()
+    start = threading.Barrier(2)
+
+    def contain(principal):
+        start.wait(timeout=3)
+        return deny_writer(store, BUCKET, principal)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(contain, [ATTACKER, SECOND_ATTACKER]))
+    assert all(result.status is ContainmentStatus.ADDED for result in results)
+    assert {s["Principal"]["AWS"] for s in store.policy["Statement"]} == {
+        ATTACKER,
+        SECOND_ATTACKER,
+    }

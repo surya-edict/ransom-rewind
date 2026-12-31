@@ -110,11 +110,14 @@ Run these in the directory that holds the Terraform files:
 
 ```bash
 tflocal init
-tflocal apply
-tflocal destroy
+tflocal apply -var='localstack_demo=true'
+tflocal destroy -var='localstack_demo=true'
 ```
 
 `tflocal` also prints a deprecation notice. It still runs Terraform normally.
+The explicit demo flag permits only the synthetic LocalStack account to demonstrate a
+scoped synthetic writer role Deny. Never enable it for AWS; no true IAM identity
+is inferred from an account-only EventBridge notification.
 Add `-auto-approve` to `apply` and `destroy` to skip the confirmation prompt.
 
 ## Known limits of the emulator
@@ -126,7 +129,8 @@ These are differences from real AWS that the code and tests have to allow for.
    blocks can still write. Tests check the policy document, not that a write
    fails.
 2. **The `requester` field in S3 events is always the account id**, never a user
-   or role, because every call comes from the same caller. Burst tests use
+   or role, because every call comes from the same caller. AWS documents its
+   EventBridge requester as an account ID or service principal as well. Burst tests use
    hand-built events with different `requester` values.
 3. **Copying an old version onto the same key is rejected.** A same-key
    `copy-object` from an older version fails with `InvalidRequest`; real AWS

@@ -83,7 +83,7 @@
             "Lambda.TooManyRequestsException"
           ],
           "IntervalSeconds": 2,
-          "MaxAttempts": 3,
+          "MaxAttempts": 6,
           "BackoffRate": 2
         }
       ],
@@ -139,27 +139,43 @@
         {
           "And": [
             {
+              "Variable": "$.rollback.all_succeeded",
+              "IsPresent": true
+            },
+            {
+              "Variable": "$.rollback.all_succeeded",
+              "BooleanEquals": true
+            },
+            {
               "Variable": "$.rollback.failed_count",
               "IsPresent": true
             },
             {
               "Variable": "$.rollback.failed_count",
-              "NumericGreaterThan": 0
+              "NumericEquals": 0
+            },
+            {
+              "Variable": "$.rollback.unresolved_count",
+              "IsPresent": true
+            },
+            {
+              "Variable": "$.rollback.unresolved_count",
+              "NumericEquals": 0
             }
           ],
-          "Next": "PartialResponse"
+          "Next": "ResponseComplete"
         }
       ],
-      "Default": "ResponseComplete"
+      "Default": "PartialResponse"
     },
     "ResponseComplete": {
       "Type": "Succeed",
-      "Comment": "Incident was contained and all affected objects finished rollback without errors."
+      "Comment": "Incident was contained and all affected objects are restored, already clean, or already deleted."
     },
     "PartialResponse": {
       "Type": "Fail",
       "Error": "PartialRollback",
-      "Cause": "One or more affected objects failed to roll back."
+      "Cause": "One or more affected objects failed rollback or remain unresolved."
     },
     "DetectionFailed": {
       "Type": "Fail",
