@@ -202,6 +202,11 @@ def respond_to_incident(
             retry=cfg.retry,
             sleep=sleep,
             on_progress=on_progress,
+            expected_versions={
+                ref.key: ref.version_id
+                for ref in incident.objects
+                if ref.bucket == bucket and ref.version_id is not None
+            },
         )
         reports.append(report)
 

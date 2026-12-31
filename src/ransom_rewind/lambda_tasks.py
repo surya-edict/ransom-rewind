@@ -30,13 +30,15 @@ import boto3
 
 from ransom_rewind.containment import UnresolvedPrincipalError, contain_incident
 from ransom_rewind.incident import Incident, ObjectRef
-from ransom_rewind.rollback import restore_keys
+from ransom_rewind.rollback import BatchRestoreReport, KeyOutcome, restore_keys
 
 logger = logging.getLogger(__name__)
 
 _s3_client: Any = None
 DEMO_ACCOUNT = "000000000000"
 DEMO_WRITER_ARN = f"arn:aws:iam::{DEMO_ACCOUNT}:role/ransom-rewind-demo-writer"
+# Below the 256 KiB States limit to leave room for other state data.
+_MAX_ROLLBACK_RESULT_BYTES = 48 * 1024
 
 
 class IncidentPayloadError(ValueError):
@@ -89,8 +91,11 @@ def incident_from_dict(payload: Any) -> Incident:
         bucket, key = item.get("bucket"), item.get("key")
         if not isinstance(bucket, str) or not isinstance(key, str):
             raise IncidentPayloadError("each entry in incident.objects needs bucket and key")
+        version_id = item.get("version_id")
+        if version_id is not None and (not isinstance(version_id, str) or not version_id):
+            raise IncidentPayloadError("object version_id must be a non-empty string")
         try:
-            objects.append(ObjectRef(bucket, key))
+            objects.append(ObjectRef(bucket, key, version_id))
         except ValueError as exc:
             raise IncidentPayloadError(str(exc)) from exc
 
@@ -137,6 +142,51 @@ def contain_handler(event: Mapping[str, Any], context: object = None) -> dict[st
     return payload
 
 
+def _compact_outcome(outcome: KeyOutcome) -> dict[str, Any]:
+    result = outcome.result
+    return {
+        "key": outcome.key,
+        "status": str(outcome.status),
+        "attempts": outcome.attempts,
+        "error_code": outcome.error_code,
+        "error_message": outcome.error_message[:512] if outcome.error_message else None,
+        "source_version_id": result.source_version_id if result else None,
+        "new_version_id": result.new_version_id if result else None,
+        "bytes_restored": result.bytes_restored if result else None,
+        "version_checks": len(result.search.checks) if result and result.search else 0,
+    }
+
+
+def _compact_report(report: BatchRestoreReport, incident_id: str) -> dict[str, Any]:
+    # Emit one bounded result per key to CloudWatch, rather than carrying full
+    # version histories through Step Functions. Local BatchRestoreReport still
+    # exposes complete version checks.
+    outcomes = [_compact_outcome(outcome) for outcome in report.outcomes]
+    for outcome in outcomes:
+        logger.info(
+            json.dumps(
+                {"incident_id": incident_id, "bucket": report.bucket, "rollback_key": outcome}
+            )
+        )
+    return {
+        "bucket": report.bucket,
+        "total": report.total,
+        "restored": report.restored,
+        "already_clean": report.already_clean,
+        "stayed_deleted": report.stayed_deleted,
+        "failed": report.failed,
+        "unresolved": report.unresolved,
+        "failed_keys": list(report.failed_keys),
+        "unresolved_keys": list(report.unresolved_keys),
+        "all_succeeded": report.all_succeeded,
+        "outcomes": outcomes,
+    }
+
+
+def _result_size(payload: Mapping[str, Any]) -> int:
+    return len(json.dumps(payload).encode("utf-8"))
+
+
 def rollback_handler(event: Mapping[str, Any], context: object = None) -> dict[str, Any]:
     """Restore every affected key to its last clean version before the incident."""
     incident = _incident_from_event(event)
@@ -147,6 +197,11 @@ def rollback_handler(event: Mapping[str, Any], context: object = None) -> dict[s
             bucket,
             [ref.key for ref in incident.objects if ref.bucket == bucket],
             incident.started_at,
+            expected_versions={
+                ref.key: ref.version_id
+                for ref in incident.objects
+                if ref.bucket == bucket and ref.version_id is not None
+            },
         )
         for bucket in incident.buckets
     ]
@@ -159,8 +214,15 @@ def rollback_handler(event: Mapping[str, Any], context: object = None) -> dict[s
         "failed_count": failed_count,
         "unresolved_count": unresolved_count,
         "all_succeeded": failed_count == 0 and unresolved_count == 0,
-        "reports": [report.to_dict() for report in reports],
+        "reports": [_compact_report(report, incident.incident_id) for report in reports],
+        "reports_truncated": False,
     }
+    if _result_size(payload) > _MAX_ROLLBACK_RESULT_BYTES:
+        # Retain authoritative totals and log key details separately.
+        payload["reports"] = []
+        payload["reports_truncated"] = True
+        if _result_size(payload) > _MAX_ROLLBACK_RESULT_BYTES:
+            payload["buckets"] = []
     if failed_count or unresolved_count:
         logger.warning(json.dumps({k: v for k, v in payload.items() if k != "reports"}))
     else:

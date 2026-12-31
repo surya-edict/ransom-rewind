@@ -303,3 +303,77 @@ def test_bad_settings_are_rejected(ddb):
         DynamoBurstStore(TABLE, client=ddb, max_attempts=0)
     with pytest.raises(ValueError, match="ttl_margin"):
         DynamoBurstStore(TABLE, client=ddb, ttl_margin=timedelta(seconds=-1))
+
+
+def test_event_receipt_prevents_recount_after_burst(ddb):
+    s = store(ddb, threshold=2)
+    assert s.record_event("alice", "a", at(0), "a", "first", version_id="v1").receipt.burst is None
+    result = s.record_event("alice", "b", at(1), "b", "second", version_id="v2")
+    assert result.receipt.burst.versions == (("a", "v1"), ("b", "v2"))
+    other = store(ddb, threshold=2)
+    replay = other.record_event("alice", "b", at(1), "b", "other")
+    assert replay.replayed and replay.receipt == result.receipt
+    assert other.record_event("alice", "a", at(0), "a", "new").replayed
+    assert s.pending("alice") == 0
+
+
+def test_lost_transaction_response_replays_committed_result(ddb, monkeypatch):
+    from botocore.exceptions import ReadTimeoutError
+
+    s = store(ddb, threshold=1)
+    original = ddb.transact_write_items
+
+    def lose_response(**kwargs):
+        original(**kwargs)
+        raise ReadTimeoutError(endpoint_url="https://example.invalid")
+
+    monkeypatch.setattr(ddb, "transact_write_items", lose_response)
+    result = s.record_event("alice", "a", at(0), "event", "first")
+    assert result.replayed and result.receipt.burst.keys == ("a",)
+    assert s.pending("alice") == 0
+
+
+def test_concurrent_event_receipt_replays_winner(ddb):
+    s = store(ddb, threshold=1)
+    rival = store(boto3.client("dynamodb", region_name="us-east-1"), threshold=1)
+    winners = []
+
+    def race(**kwargs):
+        if not winners:
+            winners.append(rival.record_event("alice", "a", at(0), "event", "winner"))
+
+    ddb.meta.events.register("before-call.dynamodb.TransactWriteItems", race)
+    result = s.record_event("alice", "a", at(0), "event", "loser")
+    assert result.replayed
+    assert result.receipt == winners[0].receipt
+
+
+def test_receipt_ttl_independent_of_expired_window(ddb):
+    s = store(ddb, threshold=1)
+    before = datetime.now(UTC).timestamp()
+    result = s.record_event("alice", "a", at(0), "trigger", "first")
+    assert result.receipt.burst is not None
+    receipt_key = s._receipt_key("alice", "trigger")
+    raw = ddb.get_item(TableName=TABLE, Key={"principal": {"S": receipt_key}})["Item"]
+    ttl = int(raw["expires_at"]["N"])
+    assert (
+        before + timedelta(days=15).total_seconds()
+        <= ttl
+        <= datetime.now(UTC).timestamp() + timedelta(days=15).total_seconds() + 1
+    )
+    ddb.delete_item(TableName=TABLE, Key={"principal": {"S": "alice"}})
+    replay = s.record_event("alice", "a", at(0), "trigger", "redelivery")
+    assert replay.replayed and replay.receipt == result.receipt
+
+
+@pytest.mark.parametrize(
+    "principal,token,event_id",
+    [
+        ("#event#forged", "token", "event"),
+        ("alice", "", "event"),
+        ("alice", "token", ""),
+    ],
+)
+def test_receipt_rejects_invalid_namespace_or_identity(ddb, principal, token, event_id):
+    with pytest.raises(ValueError):
+        store(ddb, threshold=1).record_event(principal, "a", at(0), token, event_id)

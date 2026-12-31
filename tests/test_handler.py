@@ -408,7 +408,9 @@ def test_result_dict_carries_the_incident(s3):
     assert json.loads(json.dumps(payload)) == payload
     assert payload["counted"] is True
     assert payload["incident"]["principal"] == "mallory"
-    assert payload["incident"]["objects"] == [{"bucket": BUCKET, "key": "a.pdf"}]
+    assert payload["incident"]["objects"] == [
+        {"bucket": BUCKET, "key": "a.pdf", "version_id": payload["version_id"]}
+    ]
 
 
 def test_result_dict_without_incident(s3):
@@ -500,3 +502,39 @@ def test_burst_config_from_env_rejects_bad_values(monkeypatch, name, value):
     monkeypatch.setenv(name, value)
     with pytest.raises(ValueError, match=name):
         handler.burst_config_from_env()
+
+
+def test_committed_incident_replays_after_source_removed(s3, burst_table, get_calls):
+    config = BurstConfig(threshold=2)
+    first = suspicious_event(s3, "a.pdf", "mallory", 0)
+    second = suspicious_event(s3, "b.pdf", "mallory", 1)
+    store = DynamoBurstStore(BURST_TABLE, client=burst_table, config=config)
+    assert handle(first, s3, burst=store).incident is None
+    result = handle(second, s3, burst=store)
+    assert result.incident is not None
+    s3.delete_object(Bucket=BUCKET, Key="b.pdf", VersionId=second["detail"]["object"]["version-id"])
+    second["id"] = "different-envelope"
+    before = len(get_calls)
+    replay = handle(
+        second, s3, burst=DynamoBurstStore(BURST_TABLE, client=burst_table, config=config)
+    )
+    assert replay.incident.to_dict() == result.incident.to_dict()
+    assert replay.replayed and not replay.counted
+    assert len(get_calls) == before
+    assert store.pending("mallory") == 0
+    assert [ref.version_id for ref in result.incident.objects] == [
+        first["detail"]["object"]["version-id"],
+        second["detail"]["object"]["version-id"],
+    ]
+
+
+def test_mutable_null_uses_sequencer_and_not_outer_delivery_id():
+    from ransom_rewind.events import parse_object_created
+
+    event = make_event("notes.txt", "null", 10)
+    event["detail"]["object"]["sequencer"] = "01"
+    first = handler._event_token(parse_object_created(event))
+    event["id"] = "another-envelope"
+    assert handler._event_token(parse_object_created(event)) == first
+    event["detail"]["object"]["sequencer"] = "02"
+    assert handler._event_token(parse_object_created(event)) != first

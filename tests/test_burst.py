@@ -214,3 +214,19 @@ def test_defaults():
     cfg = BurstConfig()
     assert cfg.threshold == 10
     assert cfg.window == timedelta(seconds=60)
+
+
+def test_versions_follow_latest_counted_write():
+    d = detector(threshold=2)
+    d.record("alice", "a", at(5), version_id="new")
+    d.record("alice", "a", at(4), version_id="old")
+    result = d.record("alice", "b", at(6), version_id="other")
+    assert result.versions == (("a", "new"), ("b", "other"))
+
+
+def test_memory_receipt_replays_without_counting():
+    d = detector(threshold=1)
+    original = d.record_event("alice", "a", at(0), "token", "first")
+    replay = d.record_event("alice", "a", at(0), "token", "new")
+    assert replay.replayed and replay.receipt == original.receipt
+    assert d.pending("alice") == 0

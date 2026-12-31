@@ -193,3 +193,52 @@ def test_rollback_handler_reports_unresolved_key_as_incomplete(s3: Any) -> None:
     assert result["unresolved_count"] == 1
     assert result["all_succeeded"] is False
     assert result["reports"][0]["unresolved_keys"] == ["missing.txt"]
+
+
+def test_incident_version_id_round_trip() -> None:
+    payload = _incident(["notes.txt"], T0)
+    payload["objects"][0]["version_id"] = "v-123"
+    incident = incident_from_dict(payload)
+    assert incident.objects[0].version_id == "v-123"
+    assert incident.to_dict()["objects"] == payload["objects"]
+
+
+def test_rollback_workflow_result_stays_bounded_with_long_histories(monkeypatch):
+    class HistoryOnly:
+        def list_object_versions(self, **kwargs):
+            return {
+                "Versions": [
+                    {
+                        "Key": kwargs["Prefix"],
+                        "VersionId": f"{i:04d}-abcdefghijklmnopqrstuvwx",
+                        "LastModified": T0 + timedelta(seconds=400 - i),
+                        "IsLatest": i == 0,
+                        "Size": 1,
+                        "ETag": f"v{i}",
+                    }
+                    for i in range(300)
+                ]
+            }
+
+    monkeypatch.setattr("ransom_rewind.lambda_tasks._s3_client", HistoryOnly())
+    payload = _incident([f"file{i}.txt" for i in range(10)], T0)
+    result = rollback_handler({"incident": payload})
+    assert result["unresolved_count"] == 10
+    assert not result["all_succeeded"]
+    assert len(json.dumps(result).encode("utf-8")) < 48 * 1024
+    assert all(outcome["version_checks"] == 300 for outcome in result["reports"][0]["outcomes"])
+
+
+def test_rollback_compact_result_truncates_details_but_not_counts(monkeypatch):
+    class NoHistory:
+        def list_object_versions(self, **kwargs):
+            return {}
+
+    monkeypatch.setattr("ransom_rewind.lambda_tasks._s3_client", NoHistory())
+    payload = _incident(["x" * 900 + str(i) for i in range(70)], T0)
+    result = rollback_handler({"incident": payload})
+    assert result["unresolved_count"] == 70
+    assert not result["all_succeeded"]
+    assert result["reports_truncated"]
+    assert result["reports"] == []
+    assert len(json.dumps(result).encode("utf-8")) < 48 * 1024

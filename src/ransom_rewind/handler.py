@@ -38,12 +38,12 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import StrEnum
-from typing import Any, Protocol
+from typing import Any, Protocol, runtime_checkable
 
 import boto3
 from botocore.exceptions import ClientError
 
-from ransom_rewind.burst import Burst, BurstConfig
+from ransom_rewind.burst import Burst, BurstConfig, EventReceipt, EventRecording
 from ransom_rewind.burst_store import DynamoBurstStore
 from ransom_rewind.detector import DetectorConfig, Score, score_object
 from ransom_rewind.events import NotObjectCreated, ObjectCreated, parse_object_created
@@ -66,6 +66,22 @@ class BurstRecorder(Protocol):
     """Anything that applies the burst rule: ``BurstDetector`` or ``DynamoBurstStore``."""
 
     def record(self, principal: str, key: str, at: datetime) -> Burst | None: ...
+
+
+@runtime_checkable
+class EventBurstRecorder(BurstRecorder, Protocol):
+    def lookup_event(self, principal: str, event_token: str) -> EventReceipt | None: ...
+
+    def record_event(
+        self,
+        principal: str,
+        key: str,
+        at: datetime,
+        event_token: str,
+        event_id: str,
+        *,
+        version_id: str | None = None,
+    ) -> EventRecording: ...
 
 
 class Status(StrEnum):
@@ -93,6 +109,7 @@ class ScoredObject:
     signature: str | None = None
     reasons: tuple[str, ...] = field(default_factory=tuple)
     counted: bool = False
+    replayed: bool = False
     incident: Incident | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -182,6 +199,24 @@ def _count(created: ObjectCreated, key: str, burst: BurstRecorder) -> Incident |
     )
 
 
+def _event_token(event: ObjectCreated) -> str:
+    if event.version_id and event.version_id != "null":
+        identity = ("version", event.version_id)
+    elif event.sequencer:
+        identity = ("sequencer", event.sequencer)
+    else:
+        identity = ("event", event.event_id)
+    return json.dumps([event.account, event.region, event.bucket, event.raw_key, *identity])
+
+
+def _receipt_incident(event: ObjectCreated, receipt: EventReceipt) -> Incident | None:
+    if receipt.burst is None:
+        return None
+    return incident_from_burst(
+        receipt.burst, account=event.account, region=event.region, trigger_event_id=receipt.event_id
+    )
+
+
 def handle(
     event: Mapping[str, Any],
     s3: S3Client,
@@ -198,6 +233,22 @@ def handle(
         created = parse_object_created(event)
     except NotObjectCreated as exc:
         return ScoredObject(status=Status.IGNORED, detail=str(exc))
+
+    token = _event_token(created)
+    if isinstance(burst, EventBurstRecorder):
+        receipt = burst.lookup_event(created.requester, token)
+        if receipt is not None:
+            return ScoredObject(
+                status=Status.SCORED,
+                bucket=created.bucket,
+                key=receipt.key.partition("/")[2],
+                version_id=created.version_id,
+                requester=created.requester,
+                size=created.size,
+                suspicious=True,
+                replayed=True,
+                incident=_receipt_incident(created, receipt),
+            )
 
     if created.size == 0:
         key, data = created.key, b""
@@ -218,6 +269,21 @@ def handle(
     result = _result(created, key, data, score_object(key, data, cfg))
     if not result.suspicious or burst is None:
         return result
+    if isinstance(burst, EventBurstRecorder):
+        recording = burst.record_event(
+            created.requester,
+            str(ObjectRef(created.bucket, key)),
+            created.time,
+            token,
+            created.event_id,
+            version_id=created.version_id,
+        )
+        return replace(
+            result,
+            counted=not recording.replayed,
+            replayed=recording.replayed,
+            incident=_receipt_incident(created, recording.receipt),
+        )
     return replace(result, counted=True, incident=_count(created, key, burst))
 
 

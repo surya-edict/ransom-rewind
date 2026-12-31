@@ -29,11 +29,10 @@ Restoring a key works like this:
    version, nothing is written or deleted.
 3. If the key is already at the clean version (either untouched, or already
    restored with the same content on an earlier run), nothing is written.
-4. Otherwise the clean version is read in full with ``GetObject`` and written
-   back as the newest version with ``PutObject``, keeping its content type,
-   HTTP headers and user metadata. Writing a new version on top of an incident
-   delete marker makes the key live again while leaving the marker in the
-   history as evidence.
+4. Otherwise the exact source is restored with a bounded small GetObject/PutObject
+   or server-side multipart copy, preserving headers and metadata. A conditional
+   destination write and recorded suspicious version guard protect later writes.
+   Legacy manual deletion restoration remains conditional.
 
 Choices worth knowing about:
 
@@ -45,9 +44,10 @@ Choices worth knowing about:
   restoring an encrypted file, and the score is checked as well.
 * Versions before the start are scored too, because an attack can begin with
   writes too slow or too few to fire the burst rule.
-* Rollback uses ``GetObject`` followed by ``PutObject`` rather than
-  ``CopyObject``, because LocalStack rejects a same-key ``CopyObject`` from an
-  old version. Existing versions and delete markers are never removed.
+* Small copies use GetObject followed by PutObject rather than CopyObject,
+  because LocalStack rejects same-key CopyObject from an old version. Large
+  copies use server-side multipart ranges. Existing versions and delete markers
+  are never removed.
 * Delete markers have no content, so they are never a clean version. They are
   returned with the search result, with a flag for a key whose current version
   is a delete marker.
@@ -83,9 +83,14 @@ from botocore.exceptions import ConnectionError as BotoConnectionError
 from ransom_rewind.burst import require_aware
 from ransom_rewind.detector import DetectorConfig, score_object
 from ransom_rewind.handler import ObjectMissing, read_head
+from ransom_rewind.multipart import MultipartCopyClient, multipart_copy
 
 # Error codes S3 uses when the key or the requested version does not exist.
 _MISSING_CODES = frozenset({"NoSuchKey", "NoSuchVersion", "404"})
+_CONFLICT_CODES = frozenset({"PreconditionFailed", "ConditionalRequestConflict", "409", "412"})
+# Small-object GET/PUT remains compatible with LocalStack's same-key copy limitation;
+# larger objects never enter Lambda memory.
+_SMALL_RESTORE_LIMIT = 8 * 1024 * 1024
 
 # Object headers copied from the clean version to the restored version.
 _PRESERVED_HEADERS = (
@@ -106,10 +111,12 @@ class S3VersionsClient(Protocol):
     def get_object(self, **kwargs: Any) -> dict[str, Any]: ...
 
 
-class S3RollbackClient(S3VersionsClient, Protocol):
+class S3RollbackClient(S3VersionsClient, MultipartCopyClient, Protocol):
     """The calls ``restore_key`` makes on a boto3 S3 client."""
 
     def put_object(self, **kwargs: Any) -> dict[str, Any]: ...
+
+    def head_object(self, **kwargs: Any) -> dict[str, Any]: ...
 
 
 class VersionHistoryError(Exception):
@@ -260,6 +267,8 @@ class RestoreStatus(StrEnum):
     NO_CLEAN_VERSION = "no_clean_version"
     # The chosen clean version disappeared before it could be read in full.
     SOURCE_MISSING = "source_missing"
+    SOURCE_CHANGED = "source_changed"
+    CONCURRENT_UPDATE = "concurrent_update"
 
 
 @dataclass(frozen=True)
@@ -489,33 +498,102 @@ def _same_single_part_content(latest: ObjectVersion, clean: ObjectVersion) -> bo
     return latest.etag == clean.etag
 
 
-def _read_version(
-    s3: S3VersionsClient, bucket: str, key: str, version_id: str
-) -> tuple[bytes, dict[str, Any]]:
-    """Read the full body and preserved headers of one version."""
-    params: dict[str, Any] = {"Bucket": bucket, "Key": key}
-    if version_id and version_id != "null":
-        params["VersionId"] = version_id
-    try:
-        response = s3.get_object(**params)
-    except ClientError as exc:
-        code = exc.response.get("Error", {}).get("Code", "")
-        if code in _MISSING_CODES:
-            raise ObjectMissing(f"s3://{bucket}/{key} (version {version_id}) not found") from exc
-        raise
-    body_stream = response["Body"]
-    try:
-        data = bytes(body_stream.read())
-    finally:
-        body_stream.close()
+class SourceChanged(Exception):
+    """A mutable source version changed during the restore."""
 
+
+class DestinationChanged(Exception):
+    """The original rollback target is no longer the current version."""
+
+
+@dataclass
+class _TargetGuard:
+    """Keep the first inspected destination version across local retries."""
+
+    observed: bool = False
+    version_id: str | None = None
+
+    def accepts(self, version_id: str | None) -> bool:
+        if not self.observed:
+            self.observed = True
+            self.version_id = version_id
+        return self.version_id == version_id
+
+
+def _source_params(bucket: str, key: str, version: ObjectVersion) -> dict[str, Any]:
+    # Literal "null" is an actual S3 version ID, not an omitted version selector.
+    params: dict[str, Any] = {"Bucket": bucket, "Key": key, "VersionId": version.version_id}
+    if version.etag:
+        params["IfMatch"] = version.etag
+    elif version.version_id == "null":
+        raise SourceChanged("mutable null version has no ETag")
+    return params
+
+
+def _check_source_error(exc: ClientError, bucket: str, key: str, version: ObjectVersion) -> None:
+    code = str(exc.response.get("Error", {}).get("Code", ""))
+    if code in _MISSING_CODES:
+        raise ObjectMissing(
+            f"s3://{bucket}/{key} (version {version.version_id}) not found"
+        ) from exc
+    if code in _CONFLICT_CODES:
+        raise SourceChanged(f"source version {version.version_id} changed") from exc
+
+
+def _preserved_headers(response: Mapping[str, Any]) -> dict[str, Any]:
     headers: dict[str, Any] = {}
     for name in _PRESERVED_HEADERS:
         value = response.get(name)
-        if not value:
-            continue
-        headers[name] = dict(value) if name == "Metadata" else value
-    return data, headers
+        if value:
+            headers[name] = dict(value) if name == "Metadata" else value
+    return headers
+
+
+def _read_version(
+    s3: S3VersionsClient, bucket: str, key: str, version: ObjectVersion
+) -> tuple[bytes, dict[str, Any]]:
+    """Read only a small, explicitly selected version and its preserved headers."""
+    try:
+        response = s3.get_object(**_source_params(bucket, key, version))
+    except ClientError as exc:
+        _check_source_error(exc, bucket, key, version)
+        raise
+    body_stream = response["Body"]
+    try:
+        data = bytes(body_stream.read(_SMALL_RESTORE_LIMIT + 1))
+    finally:
+        body_stream.close()
+    if len(data) != version.size or len(data) > _SMALL_RESTORE_LIMIT:
+        raise SourceChanged("source size changed or exceeded the small restore limit")
+    return data, _preserved_headers(response)
+
+
+def _large_source_headers(
+    s3: S3RollbackClient, bucket: str, key: str, version: ObjectVersion
+) -> dict[str, Any]:
+    try:
+        response = s3.head_object(**_source_params(bucket, key, version))
+    except ClientError as exc:
+        _check_source_error(exc, bucket, key, version)
+        raise
+    if response.get("ContentLength") != version.size:
+        raise SourceChanged("large source size changed")
+    return _preserved_headers(response)
+
+
+def _current_matches_snapshot(
+    s3: S3VersionsClient, bucket: str, key: str, snapshot: VersionHistory
+) -> bool:
+    # Recheck exact identity close to publication. The conditional write below
+    # is atomic for content ETags/key existence, not for S3 version IDs.
+    page = s3.list_object_versions(Bucket=bucket, Prefix=key, MaxKeys=1)
+    matches = [
+        item
+        for collection in ("Versions", "DeleteMarkers")
+        for item in page.get(collection, [])
+        if item.get("Key") == key and item.get("IsLatest")
+    ]
+    return len(matches) == 1 and matches[0].get("VersionId") == snapshot.latest_version_id
 
 
 def restore_key(
@@ -526,17 +604,20 @@ def restore_key(
     *,
     config: DetectorConfig | None = None,
     page_size: int | None = None,
+    expected_version_id: str | None = None,
+    _guard: _TargetGuard | None = None,
 ) -> RestoreResult:
     """Restore ``key`` to its last clean version before ``started_at``.
 
-    Reads the clean version in full with ``GetObject`` and writes it back as
-    the newest version with ``PutObject`` (never ``CopyObject``, which
-    LocalStack rejects for same-key copies from old versions). Existing
-    versions and delete markers are left in place.
+    Restore small objects with conditional PutObject, larger objects with
+    server-side multipart copy and conditional completion. Existing versions
+    and delete markers are left in place; a changed destination is unresolved.
     """
     require_aware(started_at)
     cfg = config or DetectorConfig()
     history = list_versions(s3, bucket, key, page_size=page_size)
+    guard = _guard or _TargetGuard()
+    same_snapshot = guard.accepts(history.latest_version_id)
 
     # Recover the pre-incident state, not merely the currently latest marker.
     # A tie at S3's timestamp precision is ambiguous; do not resurrect older data.
@@ -598,14 +679,12 @@ def restore_key(
             search=search,
         )
 
-    try:
-        body, headers = _read_version(s3, bucket, key, clean.version_id)
-    except ObjectMissing:
+    def unresolved(status: RestoreStatus) -> RestoreResult:
         return RestoreResult(
             bucket=bucket,
             key=key,
             started_at=started_at,
-            status=RestoreStatus.SOURCE_MISSING,
+            status=status,
             source_version_id=clean.version_id,
             new_version_id=None,
             bytes_restored=None,
@@ -613,7 +692,69 @@ def restore_key(
             search=search,
         )
 
-    put_response = s3.put_object(Bucket=bucket, Key=key, Body=body, **headers)
+    # Event receipt pins the suspicious destination version; a mutable null
+    # target cannot be safely identified by its ID. Do not overwrite later edits.
+    if not same_snapshot or (
+        expected_version_id is not None
+        and (expected_version_id == "null" or history.latest_version_id != expected_version_id)
+    ):
+        return unresolved(RestoreStatus.CONCURRENT_UPDATE)
+
+    if latest is not None and latest.etag:
+        destination_condition = {"IfMatch": latest.etag}
+    elif history.latest_is_delete_marker:
+        destination_condition = {"IfNoneMatch": "*"}
+    else:
+        return unresolved(RestoreStatus.CONCURRENT_UPDATE)
+
+    def ensure_snapshot() -> None:
+        if not _current_matches_snapshot(s3, bucket, key, history):
+            raise DestinationChanged("destination version changed")
+
+    try:
+        if clean.size <= _SMALL_RESTORE_LIMIT:
+            body, headers = _read_version(s3, bucket, key, clean)
+            ensure_snapshot()
+            put_response = s3.put_object(
+                Bucket=bucket, Key=key, Body=body, **headers, **destination_condition
+            )
+        else:
+            headers = _large_source_headers(s3, bucket, key, clean)
+            ensure_snapshot()
+            put_response = multipart_copy(
+                s3,
+                source_bucket=bucket,
+                source_key=key,
+                source_version_id=clean.version_id,
+                source_etag=clean.etag,
+                destination_bucket=bucket,
+                destination_key=key,
+                size_bytes=clean.size,
+                create_kwargs=headers,
+                complete_kwargs=destination_condition,
+                before_complete=ensure_snapshot,
+            )
+    except ObjectMissing:
+        return unresolved(RestoreStatus.SOURCE_MISSING)
+    except SourceChanged:
+        return unresolved(RestoreStatus.SOURCE_CHANGED)
+    except DestinationChanged:
+        return unresolved(RestoreStatus.CONCURRENT_UPDATE)
+    except ClientError as exc:
+        code = str(exc.response.get("Error", {}).get("Code", ""))
+        if exc.operation_name == "UploadPartCopy":
+            if code in _MISSING_CODES:
+                return unresolved(RestoreStatus.SOURCE_MISSING)
+            if code in _CONFLICT_CODES:
+                return unresolved(RestoreStatus.SOURCE_CHANGED)
+        if (
+            code in _CONFLICT_CODES
+            or code in _MISSING_CODES
+            and exc.operation_name in {"PutObject", "CompleteMultipartUpload"}
+        ):
+            return unresolved(RestoreStatus.CONCURRENT_UPDATE)
+        raise
+
     raw_new_id = put_response.get("VersionId")
     new_version_id = str(raw_new_id) if raw_new_id is not None else None
 
@@ -624,7 +765,7 @@ def restore_key(
         status=RestoreStatus.RESTORED,
         source_version_id=clean.version_id,
         new_version_id=new_version_id,
-        bytes_restored=len(body),
+        bytes_restored=clean.size,
         replaced_delete_marker=history.latest_is_delete_marker,
         search=search,
     )
@@ -711,6 +852,8 @@ class BatchKeyStatus(StrEnum):
     PREVIOUSLY_DELETED = "previously_deleted"
     NO_CLEAN_VERSION = "no_clean_version"
     SOURCE_MISSING = "source_missing"
+    SOURCE_CHANGED = "source_changed"
+    CONCURRENT_UPDATE = "concurrent_update"
     # Every attempt raised an error, and the error is recorded on the outcome.
     FAILED = "failed"
 
@@ -808,6 +951,8 @@ class BatchRestoreReport:
             BatchKeyStatus.NO_CLEAN_VERSION,
             BatchKeyStatus.SOURCE_MISSING,
             BatchKeyStatus.PREVIOUSLY_DELETED,
+            BatchKeyStatus.CONCURRENT_UPDATE,
+            BatchKeyStatus.SOURCE_CHANGED,
         }
         return tuple(outcome.key for outcome in self.outcomes if outcome.status in statuses)
 
@@ -839,6 +984,8 @@ class BatchRestoreReport:
             "stayed_deleted": self.stayed_deleted,
             "no_clean_version": self.no_clean_version,
             "source_missing": self.source_missing,
+            "source_changed": self.count(BatchKeyStatus.SOURCE_CHANGED),
+            "concurrent_update": self.count(BatchKeyStatus.CONCURRENT_UPDATE),
             "failed": self.failed,
             "failed_keys": list(self.failed_keys),
             "unresolved": self.unresolved,
@@ -868,12 +1015,23 @@ def _restore_with_retries(
     page_size: int | None,
     retry: RetryPolicy,
     sleep: Callable[[float], None],
+    expected_version_id: str | None = None,
 ) -> KeyOutcome:
     attempts = 0
+    guard = _TargetGuard()
     while True:
         attempts += 1
         try:
-            result = restore_key(s3, bucket, key, started_at, config=cfg, page_size=page_size)
+            result = restore_key(
+                s3,
+                bucket,
+                key,
+                started_at,
+                config=cfg,
+                page_size=page_size,
+                expected_version_id=expected_version_id,
+                _guard=guard,
+            )
         except Exception as exc:
             transient = is_transient_error(exc)
             if transient and attempts < retry.max_attempts:
@@ -907,13 +1065,14 @@ def restore_keys(
     retry: RetryPolicy | None = None,
     sleep: Callable[[float], None] = time.sleep,
     on_progress: Callable[[RestoreProgress], None] | None = None,
+    expected_versions: Mapping[str, str] | None = None,
 ) -> BatchRestoreReport:
     """Restore every key in ``keys`` to its last clean version before ``started_at``.
 
     Keys are restored one after another with ``restore_key``, in the order
     given. Repeated keys are restored once, at their first position. A key that
-    fails with a transient S3 error is tried again as ``retry`` allows; because
-    ``restore_key`` is idempotent, a retry never writes a second copy. Any other
+    fails with a transient S3 error is tried again as ``retry`` allows, holding
+    the first destination snapshot; later destination changes are unresolved. Any other
     error, or a transient error that keeps coming back, is recorded on that key
     as ``failed`` and the batch moves on to the next key. After each key,
     ``on_progress`` receives a ``RestoreProgress`` with the running counts.
@@ -935,7 +1094,17 @@ def restore_keys(
     started = time.monotonic()
 
     for key in unique:
-        outcome = _restore_with_retries(s3, bucket, key, started_at, cfg, page_size, policy, sleep)
+        outcome = _restore_with_retries(
+            s3,
+            bucket,
+            key,
+            started_at,
+            cfg,
+            page_size,
+            policy,
+            sleep,
+            (expected_versions or {}).get(key),
+        )
         outcomes.append(outcome)
         counts[outcome.status] += 1
         if on_progress is not None:

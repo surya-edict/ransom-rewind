@@ -86,8 +86,9 @@ Things to keep in mind because of the emulator:
   name does not start with the test prefix.
 - [x] **Day 18.** Restore verifier (`verifier.py`). Restore a random sample into
   a scratch bucket and compare SHA-256 hashes with the originals.
-- [x] **Day 19.** Record RTO and RPO for each verification run in DynamoDB.
-  Schedule the nightly run with EventBridge in Terraform.
+- [x] **Day 19.** Record measured sample verification duration and newest
+  verified sample age in DynamoDB (legacy fields use RTO/RPO names). Schedule
+  the nightly run with EventBridge in Terraform.
 - [x] **Day 20.** Status page in `status/`. Plain HTML and a little JavaScript
   that shows the last verified restore, its duration, and the sample size.
   Serve it locally and read its data from LocalStack.
