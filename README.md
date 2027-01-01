@@ -7,25 +7,18 @@ to block an identified writer and roll affected objects back to their last clean
 nightly check then restores a sample of objects to prove the rollback works and
 records how long it took.
 
-The project is under development. Detection, containment, rollback,
-plain-Python orchestration, the Step Functions state machine definition, and
-the Terraform resources (bucket, EventBridge rule, DynamoDB tables, Lambda
-functions, IAM roles, state machine, and the nightly verification schedule)
-are written: the Lambda handler scores each new object and raises an incident
-when the burst rule (backed by DynamoDB) fires, containment adds an idempotent
-bucket policy Deny statement for the writer, rollback finds and restores the
-last clean version of each affected key with progress reporting and safe
-retries, the orchestrator runs all three stages in one call, the ASL
-definition wires the stages together for Step Functions, Terraform defines
-the infrastructure, the nightly verification records RTO and RPO in
-DynamoDB, and a status page shows the latest verification run. The [status](#status) table below shows
-what exists. The demo runs on [LocalStack](https://www.localstack.cloud/), a
-local AWS emulator, so no AWS account is needed. The Terraform is plain AWS
-configuration, so the same files deploy to a real AWS account. **Important:** a
-standard AWS S3 EventBridge notification identifies only an account or service.
-Automatic containment is intentionally disabled for that ambiguous identity;
-trusted IAM writer attribution is still needed for a complete AWS response.
-The LocalStack demo demonstrates a synthetic role policy, not real enforcement.
+Ransom-Rewind v0.1.0 includes detection, containment, rollback, scheduled
+restore verification, a status page, and the Terraform configuration that
+creates these resources. Run the full [local demo](#local-demo) with
+`make demo`.
+
+The demo runs on [LocalStack](https://www.localstack.cloud/), a local AWS
+emulator, so no AWS account is needed. The same Terraform configuration deploys
+to a real AWS account. **Important:** a standard AWS S3 EventBridge notification
+identifies only an account or service. Automatic containment is intentionally
+disabled for that ambiguous identity; trusted IAM writer attribution is still
+needed for a complete AWS response. The LocalStack demo demonstrates a synthetic
+role policy, not real enforcement.
 
 ## The problem
 
@@ -39,17 +32,36 @@ Ransom-Rewind automates the response: notice the suspicious writes soon after
 they happen, stop the writer from doing more damage, put the clean versions
 back, and check on a schedule that recovery works.
 
-## How it works
+## Architecture
 
-This is the design the project is working towards. Detection, containment,
-rollback, plain-Python orchestration, the Step Functions state machine
-definition, the Terraform configuration, the ransomware simulator, the restore
-verifier, and the nightly verification run exist: one function can score each
-new object, track bursts in DynamoDB, block the offending principal in the
-bucket policy, and restore affected keys to their last clean version, and a
-scheduled Lambda restores a sample and records the RTO and RPO of each run,
-and the status page shows the latest run
-(see [Status](#status)).
+Every S3 Object Created event starts the Step Functions state machine directly
+through EventBridge. Detection is the first step of that state machine.
+
+```mermaid
+flowchart TD
+    Writer["S3 writer"] -->|"writes object"| Bucket[("Versioned S3 bucket")]
+    Bucket -->|"Object Created"| Events["EventBridge object rule"]
+    Events --> Detect
+    subgraph Response["Step Functions state machine"]
+        direction TB
+        Detect["Detect Lambda"] --> Decision{"Incident?"}
+        Decision -->|"no"| End["End execution"]
+        Decision -->|"yes"| Contain["Contain Lambda"]
+        Contain --> Rollback["Roll back Lambda"]
+    end
+    Bucket -.->|"object content"| Detect
+    Detect <-->|"suspicious writes per principal"| Burst[("DynamoDB burst state")]
+    Contain -->|"add bucket policy Deny"| Bucket
+    Rollback -->|"restore clean version"| Bucket
+
+    Nightly["EventBridge nightly schedule"] --> Verify["Verify Lambda"]
+    Bucket -.->|"read sample"| Verify
+    Verify -->|"restore and compare hashes"| Scratch[("S3 scratch bucket")]
+    Verify -->|"record RTO and RPO"| Results[("DynamoDB verification results")]
+    Results --> Status["Local status server and page"]
+```
+
+## How it works
 
 1. **Detection.** The bucket sends an event to EventBridge every time an object
    is created. A rule starts the Step Functions state machine, whose first
@@ -701,9 +713,9 @@ attribute name.
 
 ## Local demo
 
-The demo runs on LocalStack 4.14.0 and needs no AWS account. The Terraform
-configuration is plain AWS, so the same Terraform deploys to a real AWS
-account with `terraform`; production automatic writer attribution is not yet implemented. Install the requirements from
+The demo runs on LocalStack 4.14.0 and needs no AWS account. The same Terraform configuration deploys to a
+real AWS account with `terraform`. Production automatic writer attribution is
+not yet implemented. Install the requirements from
 [docs/local-setup.md](docs/local-setup.md), activate a virtual environment
 with the development dependencies, and run:
 
@@ -750,13 +762,21 @@ asynchronous step (default 180).
 
 ## Demo captures
 
-All four images below were captured from the same `make demo` run on
-LocalStack 4.14.0. Timings are from the emulator. LocalStack stores the Deny
-statement but does not enforce it.
+All screenshots and the animation below come from the same `make demo` run on
+LocalStack 4.14.0. The terminal screenshots were taken in Xfce Terminal, and the
+status page screenshot was taken in Chrome. Each image is embedded in an SVG
+file. Timings are from the emulator. LocalStack stores the Deny statement but
+does not enforce it.
+
+![Animation of the demo on LocalStack](docs/images/demo-animation.svg)
+
+*LocalStack: recorded terminal screens from the demo, followed by the bucket
+policy. Waiting time during Terraform deployment is shortened.*
 
 ![Demo terminal output on LocalStack](docs/images/demo-run.svg)
 
-*LocalStack: terminal output of the demo, with policy and hash details omitted where marked `[...]`.*
+*LocalStack: end of the demo, showing restored file checks, restore verification
+and stage timings.*
 
 ![Containment bucket policy on LocalStack](docs/images/demo-policy.svg)
 
@@ -764,24 +784,27 @@ statement but does not enforce it.
 
 ![Restored files on LocalStack](docs/images/demo-restored.svg)
 
-*LocalStack: restored objects, the versions of one file, and matching SHA-256 hashes of its original and restored content.*
+*LocalStack: restored objects, the versions of one file, and matching SHA-256
+hashes of its original and restored content.*
 
 ![Restore status page on LocalStack](docs/images/demo-status.svg)
 
-*LocalStack: status page in a browser, showing the verification record read from DynamoDB.*
+*LocalStack: status page in Chrome, showing the verification record read from
+DynamoDB. RTO and RPO are emulator measurements.*
 
-To take a new set of captures, install the AWS CLI, `jq`, and a Chromium-based
-browser, then run:
+To save the output and resource listings from another run, install the AWS CLI,
+`jq`, and a Chromium-based browser, then run:
 
 ```bash
 make demo-capture
 ```
 
-This runs a new demo and saves the text and images to `demo-capture/`.
-Options passed through `CAPTURE_ARGS` include `--port 4567` and
-`--browser /path/to/browser`. To capture a demo that has already finished and
-still has its LocalStack container running, pass `--demo-log` with the output
-saved from that run.
+This runs a new demo and saves the text and images to `demo-capture/`. The
+terminal-output images saved by this command are SVG renderings of the captured
+text; only its status-page image is a browser screenshot. Options passed through
+`CAPTURE_ARGS` include `--port 4567` and `--browser /path/to/browser`. To capture
+a demo that has already finished and still has its LocalStack container running,
+pass `--demo-log` with the output saved from that run.
 
 ## Status
 
@@ -808,7 +831,7 @@ saved from that run.
 | Nightly restore check with RTO and RPO in DynamoDB, scheduled in Terraform, with tests | Done |
 | Status page reading the latest verification run, with tests | Done |
 | Local demo (`make demo`) | Done |
-| Screenshots of the local demo | Done |
+| Screenshots and animation of the local demo | Done |
 
 The day-by-day plan is in [docs/ROADMAP.md](docs/ROADMAP.md).
 
@@ -843,15 +866,45 @@ account with plain `terraform`.
 
 ## Limits
 
-- The demo and any timings come from LocalStack, not from real AWS. The
-  emulator does not reproduce real latency, throttling, IAM or KMS behaviour,
-  so RTO numbers measured there are emulator numbers.
-- LocalStack stores a bucket policy Deny but does not enforce it. Containment
-  is checked by reading the policy document, not by expecting a write to fail.
+### LocalStack
+
+The demo runs on LocalStack 4.14.0. The same Terraform configuration deploys to
+real AWS with `terraform`; leave `localstack_demo` at its default value of
+`false` for AWS. LocalStack differs from AWS in these ways:
+
+- **Deny policies are not enforced.** LocalStack stores a bucket policy Deny,
+  but the named writer can still write objects. Tests check the policy document,
+  not that a write fails.
+- **S3 events do not identify individual writers.** The `requester` field is an
+  account id rather than a user or role. Burst tests use hand-built events with
+  different requesters.
+- **Copying an old version onto the same key is rejected.** The emulator rejects
+  this `copy-object` operation. Rollback reads the old version with `get-object`
+  and writes it back with `put-object`.
+- **Data does not persist across restarts.** Stopping or restarting LocalStack
+  removes its buckets, tables and functions. Start with a fresh Terraform state
+  after a restart.
+- **Local Terraform needs extra settings.** Use `tflocal` with
+  `S3_HOSTNAME=localhost`. The AWS Terraform provider is pinned to `~> 5.100`,
+  which is the version tested with this LocalStack release. These local settings
+  are separate from the Terraform files in `infra/`.
+- **Object versions can share a timestamp.** `list-object-versions` can return
+  versions with the same `LastModified` time. The current version is identified
+  by `IsLatest`.
+- **Timings and some AWS behaviour are not representative.** LocalStack does
+  not reproduce real AWS latency, throttling, IAM enforcement or KMS behaviour.
+  All screenshots and the RTO and RPO values shown above come from LocalStack.
+  The first Lambda invocation can be slower while its runtime starts.
+
+### Detection and response
+
 - Detection is based on content. It can miss ransomware that leaves files
   looking normal, and it can flag unusual but legitimate files such as
   encrypted backups. That is why one suspicious object is only a hint and the
   burst rule makes the decision.
+- Standard S3 EventBridge notifications on AWS do not identify the individual
+  IAM writer. Without trusted writer attribution, containment fails and
+  rollback does not start.
 - Rollback depends on S3 versioning being on. Versions that were deleted, or
   objects that were already encrypted before versioning was enabled, cannot be
   restored.

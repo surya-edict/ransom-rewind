@@ -4,7 +4,7 @@ One small step per day, about three weeks in total. Each step should leave the
 repository with passing tests and a passing lint check. Tick the box when the
 step is merged to `main`.
 
-Status: Day 22 done. The README shows captures of the demo run on LocalStack.
+Status: Day 23 done. All 23 days are complete; the README includes terminal and browser screenshots, an architecture diagram, a demo animation and the LocalStack limits.
 
 ## Where things run
 
@@ -97,7 +97,7 @@ Things to keep in mind because of the emulator:
 - [x] **Day 22.** Capture the demo from LocalStack: terminal output of the run,
   the policy statement added by containment, the restored files, and the status
   page in a browser. Real captures only, labelled as LocalStack.
-- [ ] **Day 23.** README update with the real screenshots, an architecture
+- [x] **Day 23.** README update with the real screenshots, an architecture
   diagram, a short demo GIF, and the emulator limits stated plainly. Tag
   `v0.1.0`.
 
